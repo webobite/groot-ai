@@ -1,0 +1,179 @@
+name: Deploy to GKE
+
+# Manual only. Nothing here runs on push, so no GPU server starts by itself.
+#
+# Authentication uses Workload Identity Federation: GitHub's OIDC token is
+# exchanged for a short-lived Google token. There are no keys or secrets in
+# the repository; the vLLM API key and Hugging Face token stay in Google
+# Secret Manager. See docs/DEPLOYMENT.md for the one-time setup.
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "What to do"
+        type: choice
+        required: true
+        default: status
+        options:
+          - status
+          - deploy
+          - start
+          - stop
+          - rollback
+      component:
+        description: "For deploy: which manifests to apply"
+        type: choice
+        default: app
+        options:
+          - app
+          - all
+          - namespace
+          - external
+      wait_for_ready:
+        description: "Wait for the server to be ready and run the smoke test (GPU cold start can take up to 20 min)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  id-token: write # needed to request the OIDC token for Workload Identity Federation
+
+concurrency:
+  group: gke-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  gke:
+    name: ${{ inputs.action }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    # Add required reviewers to this environment in Settings > Environments
+    # if you want an approval step before anything touches the cluster.
+    environment: production
+    env:
+      ACTION: ${{ inputs.action }}
+      COMPONENT: ${{ inputs.component }}
+      WAIT_FOR_READY: ${{ inputs.wait_for_ready }}
+      # Non-secret configuration lives in repository variables
+      # (Settings > Secrets and variables > Actions > Variables).
+      GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+      GCP_REGION: ${{ vars.GCP_REGION || 'us-central1' }}
+      GCP_ZONE: ${{ vars.GCP_ZONE || 'us-central1-a' }}
+      GKE_CLUSTER_NAME: ${{ vars.GKE_CLUSTER_NAME || 'groot-cluster' }}
+      GKE_NAMESPACE: ${{ vars.GKE_NAMESPACE || 'groot-inference' }}
+      GKE_DEPLOYMENT_NAME: ${{ vars.GKE_DEPLOYMENT_NAME || 'groot-vllm' }}
+      GCP_SA_EMAIL: ${{ vars.GCP_SA_EMAIL }}
+      K8S_SA_NAME: ${{ vars.K8S_SA_NAME || 'groot-inference-sa' }}
+      HF_TOKEN_SECRET_NAME: ${{ vars.HF_TOKEN_SECRET_NAME || 'groot-hf-token' }}
+      API_KEY_SECRET_NAME: ${{ vars.API_KEY_SECRET_NAME || 'groot-api-key' }}
+      GCS_MODEL_CACHE_BUCKET: ${{ vars.GCS_MODEL_CACHE_BUCKET }}
+      VLLM_MODEL: ${{ vars.VLLM_MODEL || 'Qwen/Qwen2.5-Coder-7B-Instruct' }}
+      VLLM_IMAGE: ${{ vars.VLLM_IMAGE || 'vllm/vllm-openai:v0.6.6' }}
+      GCLOUD_IMAGE: ${{ vars.GCLOUD_IMAGE || 'gcr.io/google.com/cloudsdktool/google-cloud-cli:slim' }}
+      VLLM_GPU_MEMORY_UTIL: ${{ vars.VLLM_GPU_MEMORY_UTIL || '0.90' }}
+      VLLM_MAX_MODEL_LEN: ${{ vars.VLLM_MAX_MODEL_LEN || '16384' }}
+      VLLM_MAX_NUM_SEQS: ${{ vars.VLLM_MAX_NUM_SEQS || '64' }}
+      VLLM_DTYPE: ${{ vars.VLLM_DTYPE || 'half' }}
+      VLLM_PORT: ${{ vars.VLLM_PORT || '8000' }}
+      GPU_TYPE: ${{ vars.GPU_TYPE || 'nvidia-l4' }}
+      GPU_COUNT: ${{ vars.GPU_COUNT || '1' }}
+      EXTERNAL_ALLOWED_CIDR: ${{ vars.EXTERNAL_ALLOWED_CIDR }}
+    steps:
+      - name: Only run from main
+        if: github.ref != 'refs/heads/main'
+        run: |
+          echo "::error::Run this workflow from the main branch."
+          exit 1
+
+      - name: Check required configuration
+        env:
+          WIF_PROVIDER: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          DEPLOY_SA: ${{ vars.GCP_DEPLOY_SERVICE_ACCOUNT }}
+        run: |
+          missing=0
+          for name in WIF_PROVIDER DEPLOY_SA GCP_PROJECT_ID GCP_SA_EMAIL GCS_MODEL_CACHE_BUCKET; do
+            if [ -z "${!name}" ]; then
+              echo "::error::Repository variable for $name is not set. See docs/DEPLOYMENT.md."
+              missing=1
+            fi
+          done
+          exit "$missing"
+
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Authenticate to Google Cloud (Workload Identity Federation)
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_DEPLOY_SERVICE_ACCOUNT }}
+
+      - name: Get GKE credentials
+        uses: google-github-actions/get-gke-credentials@v2
+        with:
+          cluster_name: ${{ env.GKE_CLUSTER_NAME }}
+          location: ${{ env.GCP_ZONE }}
+          project_id: ${{ env.GCP_PROJECT_ID }}
+
+      - name: Write k8s/.env from repository variables
+        run: |
+          umask 077
+          {
+            for name in GCP_PROJECT_ID GCP_REGION GCP_ZONE GKE_CLUSTER_NAME \
+                        GKE_NAMESPACE GKE_DEPLOYMENT_NAME GCP_SA_EMAIL K8S_SA_NAME \
+                        HF_TOKEN_SECRET_NAME API_KEY_SECRET_NAME GCS_MODEL_CACHE_BUCKET \
+                        VLLM_MODEL VLLM_IMAGE GCLOUD_IMAGE VLLM_GPU_MEMORY_UTIL \
+                        VLLM_MAX_MODEL_LEN VLLM_MAX_NUM_SEQS VLLM_DTYPE VLLM_PORT \
+                        GPU_TYPE GPU_COUNT EXTERNAL_ALLOWED_CIDR; do
+              # %q quotes each value so sourcing the file can't run anything.
+              printf '%s=%q\n' "$name" "${!name}"
+            done
+          } > k8s/.env
+
+      - name: Deploy manifests
+        if: inputs.action == 'deploy'
+        run: ./k8s/deploy.sh "$COMPONENT"
+
+      - name: Start server (scale to 1)
+        if: inputs.action == 'start'
+        run: kubectl scale deployment "$GKE_DEPLOYMENT_NAME" -n "$GKE_NAMESPACE" --replicas=1
+
+      - name: Stop server (scale to 0)
+        if: inputs.action == 'stop'
+        run: kubectl scale deployment "$GKE_DEPLOYMENT_NAME" -n "$GKE_NAMESPACE" --replicas=0
+
+      - name: Roll back to the previous revision
+        if: inputs.action == 'rollback'
+        run: |
+          kubectl rollout history deployment "$GKE_DEPLOYMENT_NAME" -n "$GKE_NAMESPACE"
+          kubectl rollout undo deployment "$GKE_DEPLOYMENT_NAME" -n "$GKE_NAMESPACE"
+
+      - name: Wait for the server to be ready
+        if: inputs.wait_for_ready && inputs.action != 'stop' && inputs.action != 'status'
+        run: |
+          replicas="$(kubectl get deployment "$GKE_DEPLOYMENT_NAME" -n "$GKE_NAMESPACE" -o jsonpath='{.spec.replicas}')"
+          if [ "${replicas:-0}" = "0" ]; then
+            echo "::notice::Deployment is scaled to 0, nothing to wait for. Run the 'start' action to bring it up."
+            exit 0
+          fi
+          kubectl rollout status deployment "$GKE_DEPLOYMENT_NAME" -n "$GKE_NAMESPACE" --timeout=30m
+
+      - name: Smoke test (health is up, API refuses requests without a key)
+        if: inputs.wait_for_ready && inputs.action != 'stop' && inputs.action != 'status'
+        run: ./k8s/smoke-test.sh
+
+      - name: Status
+        if: always()
+        run: |
+          echo "## Groot AI on GKE" >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo '```'
+            kubectl get deployment "$GKE_DEPLOYMENT_NAME" -n "$GKE_NAMESPACE" -o wide || true
+            echo
+            kubectl get pods -n "$GKE_NAMESPACE" -o wide || true
+            echo
+            kubectl rollout history deployment "$GKE_DEPLOYMENT_NAME" -n "$GKE_NAMESPACE" || true
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"

@@ -16,6 +16,7 @@ if [ ! -f "$ENV_FILE" ]; then
 fi
 
 set -a
+# shellcheck source=/dev/null
 source "$ENV_FILE"
 set +a
 
@@ -30,15 +31,16 @@ REPLICAS=$(kubectl get deployment "$GKE_DEPLOYMENT_NAME" -n "$GKE_NAMESPACE" \
 if [ "$REPLICAS" = "0" ] || [ -z "$REPLICAS" ]; then
   echo "Server is scaled to 0. Starting it..."
   kubectl scale deployment "$GKE_DEPLOYMENT_NAME" -n "$GKE_NAMESPACE" --replicas=1
-  echo "Waiting for pod to be ready (this may take a few minutes)..."
-  kubectl wait --for=condition=ready pod -l app=groot,component=inference \
-    -n "$GKE_NAMESPACE" --timeout=600s
+  echo "Waiting for the server to be ready (GPU node + model load, up to ~20 minutes)..."
+  # rollout status waits for the pod to exist and be ready; 'kubectl wait -l'
+  # fails straight away if the pod hasn't been created yet.
+  kubectl rollout status deployment "$GKE_DEPLOYMENT_NAME" -n "$GKE_NAMESPACE" --timeout=30m
 fi
 
 echo ""
 echo "vLLM is running. Starting port forward..."
 echo ""
-echo "API available at: http://localhost:${VLLM_PORT}"
+echo "API available at: http://localhost:${VLLM_PORT} (only on this machine)"
 echo "  Health:      http://localhost:${VLLM_PORT}/health"
 echo "  Chat:        http://localhost:${VLLM_PORT}/v1/chat/completions"
 echo "  Completions: http://localhost:${VLLM_PORT}/v1/completions"

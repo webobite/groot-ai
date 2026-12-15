@@ -5,26 +5,111 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NODE_VERSION: 22
+  PNPM_VERSION: 9
 
 jobs:
   build:
+    name: Lint, type-check, unit test, package
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: pnpm/action-setup@v4
         with:
-          version: 9
+          version: ${{ env.PNPM_VERSION }}
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: ${{ env.NODE_VERSION }}
           cache: pnpm
 
-      - run: pnpm install --frozen-lockfile
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
 
-      - run: pnpm run check-types
+      - name: Type-check
+        run: pnpm run check-types
 
-      - run: pnpm run lint
+      - name: Lint
+        run: pnpm run lint
 
-      - run: node esbuild.js --production
+      - name: Unit tests
+        run: pnpm run test:unit
+
+      - name: Audit production and dev dependencies
+        # Fails the build on high or critical advisories.
+        run: pnpm audit --audit-level high
+
+      - name: Package VSIX
+        run: pnpm run package:vsix
+
+      - name: Upload VSIX
+        uses: actions/upload-artifact@v4
+        with:
+          name: groot-ai-vsix
+          path: "*.vsix"
+          if-no-files-found: error
+          retention-days: 14
+
+  integration:
+    name: Integration tests (VS Code)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: ${{ env.PNPM_VERSION }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Run extension tests in VS Code
+        run: xvfb-run -a pnpm test
+
+  infra:
+    name: Check Kubernetes manifests and scripts
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: ShellCheck deploy scripts
+        run: shellcheck k8s/*.sh
+
+      - name: Render manifests from .env.example
+        # deploy.sh "render" writes k8s/.rendered/ and runs the safety
+        # checks (API key wiring, unsubstituted variables) without kubectl.
+        run: |
+          cp k8s/.env.example k8s/.env
+          sed -i 's|^EXTERNAL_ALLOWED_CIDR=.*|EXTERNAL_ALLOWED_CIDR=203.0.113.10/32|' k8s/.env
+          ./k8s/deploy.sh render
+
+      - name: Validate rendered manifests against the Kubernetes schema
+        run: |
+          docker run --rm -v "$PWD/k8s/.rendered:/manifests:ro" \
+            ghcr.io/yannh/kubeconform:v0.6.7 \
+            -strict -summary -ignore-missing-schemas /manifests
