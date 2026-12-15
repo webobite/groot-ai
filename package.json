@@ -44,6 +44,13 @@
   "activationEvents": [
     "onStartupFinished"
   ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false,
+      "description": "Groot AI runs gcloud and kubectl and sends code to your server, so it stays off in Restricted Mode."
+    },
+    "virtualWorkspaces": false
+  },
   "main": "./dist/extension.js",
   "contributes": {
     "viewsContainers": {
@@ -65,11 +72,6 @@
       ]
     },
     "commands": [
-      {
-        "command": "groot-ai.sendMessage",
-        "title": "Groot AI: Send Message",
-        "icon": "$(send)"
-      },
       {
         "command": "groot-ai.newChat",
         "title": "Groot AI: New Chat",
@@ -104,6 +106,14 @@
       {
         "command": "groot-ai.serverStatus",
         "title": "Groot AI: Check Server Status"
+      },
+      {
+        "command": "groot-ai.setApiKey",
+        "title": "Groot AI: Set API Key"
+      },
+      {
+        "command": "groot-ai.clearApiKey",
+        "title": "Groot AI: Clear API Key"
       },
       {
         "command": "groot-ai.toggleInlineCompletion",
@@ -155,7 +165,8 @@
         "groot-ai.serverUrl": {
           "type": "string",
           "default": "http://localhost:8000",
-          "description": "URL of your vLLM inference server (OpenAI-compatible API endpoint)"
+          "description": "URL of your vLLM inference server (OpenAI-compatible API endpoint). Machine scope: a workspace's settings cannot change it.",
+          "scope": "machine"
         },
         "groot-ai.modelName": {
           "type": "string",
@@ -165,7 +176,9 @@
         "groot-ai.apiKey": {
           "type": "string",
           "default": "",
-          "description": "API key for authentication (leave empty if not configured)"
+          "scope": "machine",
+          "markdownDeprecationMessage": "Use the **Groot AI: Set API Key** command instead. The key is now kept in secure storage, and a value here is moved there automatically.",
+          "description": "Deprecated: use the \"Groot AI: Set API Key\" command."
         },
         "groot-ai.maxTokens": {
           "type": "number",
@@ -177,6 +190,12 @@
           "default": 0.1,
           "description": "Sampling temperature (0.0 = deterministic, 1.0 = creative)"
         },
+        "groot-ai.maxContextTokens": {
+          "type": "number",
+          "default": 16384,
+          "minimum": 2048,
+          "description": "Context window of the model on the server (vLLM --max-model-len). Older chat turns are dropped to stay inside it."
+        },
         "groot-ai.inlineCompletionsEnabled": {
           "type": "boolean",
           "default": true,
@@ -187,40 +206,47 @@
           "default": 500,
           "description": "Delay in ms before triggering inline completion"
         },
+        "groot-ai.inlineCompletionExclude": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "markdownDescription": "Extra glob patterns for files that never get inline completions (their contents are never sent to the server). Secrets such as `.env`, `*.pem` and `*.key` are always excluded."
+        },
         "groot-ai.gke.projectId": {
           "type": "string",
-          "default": "groot-dev-507402",
-          "description": "GCP Project ID for server start/stop controls"
+          "default": "",
+          "description": "GCP Project ID for server start/stop controls",
+          "scope": "machine"
         },
         "groot-ai.gke.clusterName": {
           "type": "string",
           "default": "groot-cluster",
-          "description": "GKE cluster name"
+          "description": "GKE cluster name",
+          "scope": "machine"
         },
         "groot-ai.gke.zone": {
           "type": "string",
           "default": "us-central1-a",
-          "description": "GKE cluster zone"
+          "description": "GKE cluster zone",
+          "scope": "machine"
         },
         "groot-ai.gke.deploymentName": {
           "type": "string",
           "default": "groot-vllm",
-          "description": "Kubernetes deployment name for the inference server"
+          "description": "Kubernetes deployment name for the inference server",
+          "scope": "machine"
         },
         "groot-ai.gke.namespace": {
           "type": "string",
           "default": "groot-inference",
-          "description": "Kubernetes namespace"
+          "description": "Kubernetes namespace",
+          "scope": "machine"
         }
       }
     },
     "keybindings": [
-      {
-        "command": "groot-ai.sendMessage",
-        "key": "ctrl+enter",
-        "mac": "cmd+enter",
-        "when": "webviewId == 'groot-ai.chatView'"
-      },
       {
         "command": "groot-ai.toggleInlineCompletion",
         "key": "ctrl+shift+g",
@@ -231,16 +257,18 @@
   "scripts": {
     "vscode:prepublish": "pnpm run package",
     "compile": "pnpm run check-types && pnpm run lint && node esbuild.js",
-    "watch": "npm-run-all -p watch:*",
+    "watch": "pnpm run \"/^watch:/\"",
     "watch:esbuild": "node esbuild.js --watch",
     "watch:tsc": "tsc --noEmit --watch --project tsconfig.json",
     "package": "pnpm run check-types && pnpm run lint && node esbuild.js --production",
     "compile-tests": "tsc -p . --outDir out",
     "watch-tests": "tsc -p . -w --outDir out",
-    "pretest": "pnpm run compile-tests && pnpm run compile && pnpm run lint",
+    "pretest": "pnpm run compile-tests && pnpm run compile",
     "check-types": "tsc --noEmit",
     "lint": "eslint src",
-    "test": "vscode-test"
+    "test": "vscode-test",
+    "test:unit": "pnpm run compile-tests && node --test \"out/test/unit/**/*.test.js\"",
+    "package:vsix": "pnpm dlx @vscode/vsce@3 package --no-dependencies"
   },
   "devDependencies": {
     "@types/vscode": "^1.128.0",
@@ -249,7 +277,6 @@
     "typescript-eslint": "^8.61.1",
     "eslint": "^10.5.0",
     "esbuild": "^0.28.1",
-    "npm-run-all": "^4.1.5",
     "typescript": "^6.0.3",
     "@vscode/test-cli": "^0.0.15",
     "@vscode/test-electron": "^3.0.0"
@@ -257,5 +284,14 @@
   "overrides": {
     "diff": "^8.0.4",
     "serialize-javascript": "^7.0.6"
+  },
+  "pnpm": {
+    "overrides": {
+      "cross-spawn@<7.1.1": "^7.1.1",
+      "brace-expansion@<1.1.20": "^1.1.20",
+      "brace-expansion@>=2.0.0 <2.1.6": "^2.1.6",
+      "brace-expansion@>=4.0.0 <5.0.11": "^5.0.11",
+      "serialize-javascript@<7.0.3": "^7.0.3"
+    }
   }
 }

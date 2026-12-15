@@ -1,6 +1,12 @@
 # service-external.yaml
 # External LoadBalancer Service for vLLM
 # COST: ~$18/month — delete when not demoing
+#
+# SECURITY: this is plain HTTP. Only the IP range in EXTERNAL_ALLOWED_CIDR
+# (set in k8s/.env, for example your own IP as 203.0.113.10/32) can reach it.
+# deploy.sh refuses to apply it without that, or with 0.0.0.0/0.
+# For anything beyond a short demo, use ./k8s/port-forward.sh instead, or put
+# a GKE Gateway with a managed TLS certificate in front.
 
 apiVersion: v1
 kind: Service
@@ -13,6 +19,8 @@ metadata:
     exposure: external
 spec:
   type: LoadBalancer
+  loadBalancerSourceRanges:
+    - ${EXTERNAL_ALLOWED_CIDR}
   selector:
     app: groot
     component: inference

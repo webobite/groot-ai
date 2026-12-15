@@ -15,6 +15,7 @@ if [ ! -f "$ENV_FILE" ]; then
 fi
 
 set -a
+# shellcheck source=/dev/null
 source "$ENV_FILE"
 set +a
 
@@ -34,6 +35,7 @@ kubectl scale deployment "$GKE_DEPLOYMENT_NAME" -n "$GKE_NAMESPACE" --replicas=0
 
 echo ""
 echo "Server scaled to 0. GPU node will be released in ~5-10 minutes."
-echo "You're now only paying for the control plane (~\$5.50/day)."
+echo "You're now only paying for the control plane and default node (~\$3.40/day,"
+echo "less if the GKE free tier credit covers your cluster's management fee)."
 echo ""
 echo "To start again: ./k8s/port-forward.sh"

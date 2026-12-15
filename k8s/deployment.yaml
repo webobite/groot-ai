@@ -2,7 +2,9 @@
 # vLLM inference server on GKE with GPU
 #
 # This is a TEMPLATE — deploy with: ./k8s/deploy.sh
-# Variables are substituted from k8s/.env at deploy time.
+# Only the variables listed in deploy.sh (TEMPLATE_VARS) are substituted from
+# k8s/.env at deploy time. Shell variables inside the container scripts, such
+# as $VLLM_API_KEY, are left as they are and resolved when the pod starts.
 
 apiVersion: apps/v1
 kind: Deployment
@@ -14,7 +16,8 @@ metadata:
     component: inference
     version: v1
 spec:
-  replicas: 1
+  # Set by deploy.sh to the current replica count (1 on first deploy).
+  replicas: ${REPLICAS}
   selector:
     matchLabels:
       app: groot
@@ -35,6 +38,10 @@ spec:
     spec:
       serviceAccountName: ${K8S_SA_NAME}
 
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+
       nodeSelector:
         cloud.google.com/gke-accelerator: ${GPU_TYPE}
 
@@ -49,11 +56,12 @@ spec:
       # ── Init Container: Fetch secrets from Secret Manager ────
       initContainers:
         - name: fetch-secrets
-          image: gcr.io/google.com/cloudsdktool/google-cloud-cli:slim
+          image: ${GCLOUD_IMAGE}
           command:
             - sh
             - -c
             - |
+              set -eu
               echo "Fetching secrets from Secret Manager..."
 
               gcloud secrets versions access latest \
@@ -77,6 +85,10 @@ spec:
                 exit 1
               fi
               echo "API key fetched successfully"
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           resources:
             requests:
               cpu: 100m
@@ -96,36 +108,44 @@ spec:
             - sh
             - -c
             - |
-              export HF_TOKEN=$(cat /secrets/hf-token)
-              export HUGGING_FACE_HUB_TOKEN=$HF_TOKEN
-              VLLM_API_KEY=$(cat /secrets/api-key)
+              set -eu
+              export HF_TOKEN="$(cat /secrets/hf-token)"
+              export HUGGING_FACE_HUB_TOKEN="$HF_TOKEN"
+              VLLM_API_KEY="$(cat /secrets/api-key)"
+
+              if [ -z "$VLLM_API_KEY" ]; then
+                echo "ERROR: API key is empty, refusing to start without authentication"
+                exit 1
+              fi
 
               echo "Starting vLLM server..."
               echo "Model: ${VLLM_MODEL}"
               echo "GPU memory utilization: ${VLLM_GPU_MEMORY_UTIL}"
               echo "Max context length: ${VLLM_MAX_MODEL_LEN} tokens"
-              echo "API key authentication: ENABLED"
+              echo "API key authentication: ENABLED (${#VLLM_API_KEY}-character key)"
 
               exec python3 -m vllm.entrypoints.openai.api_server \
-                --model ${VLLM_MODEL} \
+                --model "${VLLM_MODEL}" \
                 --host 0.0.0.0 \
-                --port ${VLLM_PORT} \
-                --gpu-memory-utilization ${VLLM_GPU_MEMORY_UTIL} \
-                --max-model-len ${VLLM_MAX_MODEL_LEN} \
-                --tensor-parallel-size ${GPU_COUNT} \
-                --trust-remote-code \
+                --port "${VLLM_PORT}" \
+                --gpu-memory-utilization "${VLLM_GPU_MEMORY_UTIL}" \
+                --max-model-len "${VLLM_MAX_MODEL_LEN}" \
+                --tensor-parallel-size "${GPU_COUNT}" \
                 --download-dir /local-cache \
-                --dtype ${VLLM_DTYPE} \
-                --max-num-seqs ${VLLM_MAX_NUM_SEQS} \
+                --dtype "${VLLM_DTYPE}" \
+                --max-num-seqs "${VLLM_MAX_NUM_SEQS}" \
                 --api-key "$VLLM_API_KEY"
 
           env:
-            - name: TRANSFORMERS_CACHE
-              value: /local-cache
             - name: HF_HOME
               value: /local-cache
             - name: NCCL_DEBUG
               value: WARN
+
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
 
           ports:
             - name: http
@@ -179,6 +199,7 @@ spec:
               mountPath: /local-cache
             - name: model-cache
               mountPath: /model-cache
+              readOnly: true
 
       volumes:
         - name: dshm
@@ -195,6 +216,7 @@ spec:
         - name: model-cache
           csi:
             driver: gcsfuse.csi.storage.gke.io
+            readOnly: true
             volumeAttributes:
               bucketName: ${GCS_MODEL_CACHE_BUCKET}
               mountOptions: "implicit-dirs"

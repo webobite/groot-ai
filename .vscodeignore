@@ -19,3 +19,8 @@ google-cloud-cli-darwin-arm.tar.gz
 **/*.ts
 **/.vscode-test.*
 CONTRIBUTING.md
+.github/**
+docs/**
+k8s/**
+**/test/**
+.vscode-test.mjs

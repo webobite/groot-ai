@@ -1,46 +1,74 @@
 import * as vscode from 'vscode';
-import * as https from 'https';
-import * as http from 'http';
+import { ApiKeyStore } from './apiKeyStore';
+import { AbortError, requestText, streamText } from './lib/httpClient';
+import { ChatMessage } from './lib/history';
+import { SseParser } from './lib/sse';
+import { isHttpUrl, isInsecureRemoteUrl } from './lib/url';
 
-export interface ChatMessage {
-  role: 'system' | 'user' | 'assistant';
-  content: string;
+export type { ChatMessage } from './lib/history';
+
+export interface ChatResult {
+  text: string;
+  cancelled: boolean;
 }
 
-export interface CompletionRequest {
-  model: string;
-  messages: ChatMessage[];
-  max_tokens: number;
-  temperature: number;
-  stream: boolean;
-  stop?: string[];
-}
+const HEALTH_TIMEOUT_MS = 5_000;
+const INLINE_TIMEOUT_MS = 15_000;
+const CHAT_FIRST_BYTE_TIMEOUT_MS = 60_000;
+const CHAT_IDLE_TIMEOUT_MS = 60_000;
 
-export interface CompletionChunk {
-  choices: Array<{
-    delta: { content?: string; role?: string };
-    finish_reason: string | null;
-  }>;
+/** Turn a VS Code cancellation token into an AbortSignal. */
+export function toAbortSignal(token?: vscode.CancellationToken): { signal?: AbortSignal; dispose: () => void } {
+  if (!token) {
+    return { signal: undefined, dispose: () => undefined };
+  }
+  const controller = new AbortController();
+  if (token.isCancellationRequested) {
+    controller.abort();
+  }
+  const sub = token.onCancellationRequested(() => controller.abort());
+  return { signal: controller.signal, dispose: () => sub.dispose() };
 }
 
 /**
- * OpenAI-compatible API client for vLLM inference server.
- * 
+ * OpenAI-compatible API client for the vLLM inference server.
+ *
  * WHY OpenAI-compatible: vLLM exposes the same /v1/chat/completions
- * and /v1/completions endpoints as OpenAI's API. This means:
- * 1. You can swap between self-hosted and OpenAI without code changes
- * 2. Any OpenAI SDK or library works out of the box
- * 3. The streaming format (SSE with data: JSON lines) is identical
+ * and /v1/completions endpoints as OpenAI's API, so the same client works
+ * against any compatible server, and the streaming format (SSE with
+ * `data:` JSON lines) is identical.
  */
 export class VllmClient {
+  private static warnedInsecureUrls = new Set<string>();
+
+  constructor(private readonly apiKeys: ApiKeyStore) {}
+
   private getConfig() {
     const config = vscode.workspace.getConfiguration('groot-ai');
+    const serverUrl = config.get<string>('serverUrl', 'http://localhost:8000').replace(/\/+$/, '');
+    if (!isHttpUrl(serverUrl)) {
+      throw new Error(`groot-ai.serverUrl "${serverUrl}" must start with http:// or https://`);
+    }
+    if (isInsecureRemoteUrl(serverUrl) && !VllmClient.warnedInsecureUrls.has(serverUrl)) {
+      VllmClient.warnedInsecureUrls.add(serverUrl);
+      void vscode.window.showWarningMessage(
+        `Groot AI: ${serverUrl} is plain HTTP on another machine, so your code and API key travel unencrypted. ` +
+          'Use port-forward (http://localhost:8000) or an https:// URL.'
+      );
+    }
     return {
-      serverUrl: config.get<string>('serverUrl', 'http://localhost:8000'),
+      serverUrl,
       modelName: config.get<string>('modelName', 'Qwen/Qwen2.5-Coder-7B-Instruct'),
-      apiKey: config.get<string>('apiKey', ''),
       maxTokens: config.get<number>('maxTokens', 2048),
       temperature: config.get<number>('temperature', 0.1),
+    };
+  }
+
+  private async headers(json: boolean): Promise<Record<string, string>> {
+    const apiKey = await this.apiKeys.get();
+    return {
+      ...(json ? { 'Content-Type': 'application/json' } : {}),
+      ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
     };
   }
 
@@ -49,209 +77,108 @@ export class VllmClient {
    * Hits the /v1/models endpoint which lists available models.
    */
   async healthCheck(): Promise<{ ok: boolean; models?: string[]; error?: string }> {
-    const { serverUrl, apiKey } = this.getConfig();
     try {
-      const response = await this.httpRequest(`${serverUrl}/v1/models`, {
+      const { serverUrl } = this.getConfig();
+      const response = await requestText(`${serverUrl}/v1/models`, {
         method: 'GET',
-        headers: apiKey ? { 'Authorization': `Bearer ${apiKey}` } : {},
+        headers: await this.headers(false),
+        timeoutMs: HEALTH_TIMEOUT_MS,
       });
-      const data = JSON.parse(response);
-      const models = data.data?.map((m: any) => m.id) || [];
+      const data = JSON.parse(response) as { data?: Array<{ id?: unknown }> };
+      const models = (data.data ?? []).map((m) => String(m.id ?? '')).filter(Boolean);
       return { ok: true, models };
-    } catch (err: any) {
-      return { ok: false, error: err.message };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
     }
   }
 
   /**
-   * Send a chat completion request with streaming.
-   * 
-   * WHY streaming: Without streaming, the user stares at a blank screen
-   * for 5-30 seconds while the model generates the full response. With
-   * streaming (Server-Sent Events), tokens appear as they're generated,
-   * giving immediate feedback. vLLM sends each token as a JSON chunk
-   * prefixed with "data: " followed by the chunk JSON.
-   * 
-   * The onToken callback fires for each token, allowing the webview
-   * to update in real-time.
+   * Send a chat completion request with streaming. onToken fires for each
+   * token as it arrives. Cancelling the token stops the request and returns
+   * what was received so far.
    */
   async chatCompletion(
     messages: ChatMessage[],
     onToken: (token: string) => void,
     cancellation?: vscode.CancellationToken
-  ): Promise<string> {
+  ): Promise<ChatResult> {
     const config = this.getConfig();
-    const url = `${config.serverUrl}/v1/chat/completions`;
-
-    const body: CompletionRequest = {
+    const body = JSON.stringify({
       model: config.modelName,
       messages,
       max_tokens: config.maxTokens,
       temperature: config.temperature,
       stream: true,
-    };
-
-    return new Promise((resolve, reject) => {
-      const parsedUrl = new URL(url);
-      const transport = parsedUrl.protocol === 'https:' ? https : http;
-      let fullResponse = '';
-
-      const req = transport.request(
-        {
-          hostname: parsedUrl.hostname,
-          port: parsedUrl.port,
-          path: parsedUrl.pathname,
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            ...(config.apiKey ? { 'Authorization': `Bearer ${config.apiKey}` } : {}),
-          },
-        },
-        (res) => {
-          if (res.statusCode !== 200) {
-            let errorBody = '';
-            res.on('data', (chunk) => (errorBody += chunk));
-            res.on('end', () => reject(new Error(`Server returned ${res.statusCode}: ${errorBody}`)));
-            return;
-          }
-
-          let buffer = '';
-
-          res.on('data', (chunk: Buffer) => {
-            buffer += chunk.toString();
-
-            // Process complete SSE lines from the buffer
-            const lines = buffer.split('\n');
-            // Keep the last incomplete line in the buffer
-            buffer = lines.pop() || '';
-
-            for (const line of lines) {
-              const trimmed = line.trim();
-              if (!trimmed || trimmed.startsWith(':')) continue;
-              if (trimmed === 'data: [DONE]') continue;
-              if (!trimmed.startsWith('data: ')) continue;
-
-              try {
-                const json: CompletionChunk = JSON.parse(trimmed.slice(6));
-                const content = json.choices[0]?.delta?.content;
-                if (content) {
-                  fullResponse += content;
-                  onToken(content);
-                }
-              } catch {
-                // Skip malformed chunks — this happens occasionally
-                // with network buffering, and is safe to ignore
-              }
-            }
-          });
-
-          res.on('end', () => resolve(fullResponse));
-          res.on('error', reject);
-        }
-      );
-
-      // Handle cancellation (user clicks stop)
-      if (cancellation) {
-        cancellation.onCancellationRequested(() => {
-          req.destroy();
-          resolve(fullResponse);
-        });
-      }
-
-      req.on('error', reject);
-      req.write(JSON.stringify(body));
-      req.end();
     });
-  }
 
-  /**
-   * Non-streaming completion for inline code suggestions.
-   * Uses /v1/completions (not chat) for fill-in-the-middle (FIM).
-   * 
-   * WHY FIM: Chat completions work on full conversations, but for
-   * inline code completion you need "fill in the middle" — given
-   * code before and after the cursor, predict what goes in between.
-   * vLLM supports this through the standard completions endpoint
-   * with a specially formatted prompt.
-   */
-  async inlineCompletion(
-    prefix: string,
-    suffix: string,
-    language: string
-  ): Promise<string> {
-    const config = this.getConfig();
-    const url = `${config.serverUrl}/v1/completions`;
-
-    // FIM format for Qwen2.5-Coder
-    const prompt = `<|fim_prefix|>${prefix}<|fim_suffix|>${suffix}<|fim_middle|>`;
-
-    const body = {
-      model: config.modelName,
-      prompt,
-      max_tokens: 256,
-      temperature: 0.0,  // Deterministic for completions
-      stop: ['\n\n', '<|fim_pad|>', '<|endoftext|>'],
-      stream: false,
+    const parser = new SseParser();
+    let text = '';
+    const emit = (tokens: string[]) => {
+      for (const t of tokens) {
+        text += t;
+        onToken(t);
+      }
     };
 
+    const { signal, dispose } = toAbortSignal(cancellation);
     try {
-      const response = await this.httpRequest(url, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(config.apiKey ? { 'Authorization': `Bearer ${config.apiKey}` } : {}),
+      await streamText(
+        `${config.serverUrl}/v1/chat/completions`,
+        {
+          method: 'POST',
+          headers: await this.headers(true),
+          body,
+          firstByteTimeoutMs: CHAT_FIRST_BYTE_TIMEOUT_MS,
+          idleTimeoutMs: CHAT_IDLE_TIMEOUT_MS,
+          signal,
         },
-        body: JSON.stringify(body),
-      });
-
-      const data = JSON.parse(response);
-      return data.choices?.[0]?.text?.trim() || '';
-    } catch {
-      return '';
+        (chunk) => emit(parser.feed(chunk))
+      );
+      emit(parser.flush());
+      return { text, cancelled: false };
+    } catch (err) {
+      if (err instanceof AbortError) {
+        return { text, cancelled: true };
+      }
+      throw err;
+    } finally {
+      dispose();
     }
   }
 
   /**
-   * Simple HTTP request helper. We use Node's built-in http/https
-   * instead of fetch() because VS Code's extension host doesn't
-   * always have fetch available in older versions, and we want
-   * maximum compatibility.
+   * Non-streaming fill-in-the-middle completion for inline suggestions,
+   * using /v1/completions with Qwen2.5-Coder's FIM tokens. Returns '' on
+   * any failure: inline completions should never interrupt the user.
    */
-  private httpRequest(
-    url: string,
-    options: { method: string; headers?: Record<string, string>; body?: string }
-  ): Promise<string> {
-    return new Promise((resolve, reject) => {
-      const parsedUrl = new URL(url);
-      const transport = parsedUrl.protocol === 'https:' ? https : http;
-
-      const req = transport.request(
-        {
-          hostname: parsedUrl.hostname,
-          port: parsedUrl.port,
-          path: parsedUrl.pathname + parsedUrl.search,
-          method: options.method,
-          headers: options.headers,
-        },
-        (res) => {
-          let data = '';
-          res.on('data', (chunk) => (data += chunk));
-          res.on('end', () => {
-            if (res.statusCode && res.statusCode >= 400) {
-              reject(new Error(`HTTP ${res.statusCode}: ${data}`));
-            } else {
-              resolve(data);
-            }
-          });
-          res.on('error', reject);
-        }
-      );
-
-      req.on('error', reject);
-      if (options.body) {
-        req.write(options.body);
-      }
-      req.end();
-    });
+  async inlineCompletion(prefix: string, suffix: string, cancellation?: vscode.CancellationToken): Promise<string> {
+    const { signal, dispose } = toAbortSignal(cancellation);
+    try {
+      const config = this.getConfig();
+      const body = JSON.stringify({
+        model: config.modelName,
+        prompt: `<|fim_prefix|>${prefix}<|fim_suffix|>${suffix}<|fim_middle|>`,
+        max_tokens: 256,
+        temperature: 0.0,
+        stop: ['\n\n', '<|fim_pad|>', '<|endoftext|>', '<|file_sep|>'],
+        stream: false,
+      });
+      const response = await requestText(`${config.serverUrl}/v1/completions`, {
+        method: 'POST',
+        headers: await this.headers(true),
+        body,
+        timeoutMs: INLINE_TIMEOUT_MS,
+        signal,
+      });
+      const data = JSON.parse(response) as { choices?: Array<{ text?: unknown }> };
+      const text = data.choices?.[0]?.text;
+      // Keep leading whitespace and newlines: they carry indentation and
+      // line breaks. Only trailing whitespace is dropped.
+      return typeof text === 'string' ? text.trimEnd() : '';
+    } catch {
+      return '';
+    } finally {
+      dispose();
+    }
   }
 }

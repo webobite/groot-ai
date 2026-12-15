@@ -72,7 +72,7 @@ Before you begin, make sure you have:
 1. **Google Cloud account** with billing enabled and a project created.
 2. **gcloud CLI** — [install guide](https://cloud.google.com/sdk/docs/install). After installing, run `gcloud auth login` and `gcloud config set project YOUR_PROJECT_ID`.
 3. **kubectl** — installed automatically with `gcloud components install kubectl`, or via your package manager.
-4. **Node.js 18+** and **pnpm** — for building the VS Code extension.
+4. **Node.js 22+** and **pnpm 9+** — for building the VS Code extension.
 5. **VS Code 1.128+** — the extension uses APIs from this version.
 6. **Hugging Face account** — create an access token at [huggingface.co/settings/tokens](https://huggingface.co/settings/tokens) (read access is sufficient).
 7. **GPU quota** — your project needs at least 1 `GPUS_ALL_REGIONS` quota and 1 `NVIDIA_L4_GPUS` quota in your chosen region. Request increases at [IAM & Admin → Quotas](https://console.cloud.google.com/iam-admin/quotas). Approval is usually same-day.
@@ -104,15 +104,9 @@ export PROJECT_ID=$(gcloud config get-value project)
 gcloud iam service-accounts create groot-gke-sa \
   --display-name="Groot GKE Service Account"
 
-# Grant least-privilege roles
-gcloud projects add-iam-policy-binding $PROJECT_ID \
-  --member="serviceAccount:groot-gke-sa@${PROJECT_ID}.iam.gserviceaccount.com" \
-  --role="roles/secretmanager.secretAccessor"
-
-gcloud projects add-iam-policy-binding $PROJECT_ID \
-  --member="serviceAccount:groot-gke-sa@${PROJECT_ID}.iam.gserviceaccount.com" \
-  --role="roles/storage.objectUser"
 ```
+
+Access is granted on the two secrets and the bucket themselves (in steps 3 and 4), not on the whole project, so the pod can read only what it needs.
 
 ### 3. Store Secrets
 
@@ -125,7 +119,14 @@ echo -n "hf_YOUR_TOKEN_HERE" | \
 echo -n "$(openssl rand -hex 32)" | \
   gcloud secrets create groot-api-key --data-file=-
 
-# Save the API key locally — you'll need it for VS Code settings
+# Let the pod's service account read these two secrets, and nothing else
+for SECRET in groot-hf-token groot-api-key; do
+  gcloud secrets add-iam-policy-binding "$SECRET" \
+    --member="serviceAccount:groot-gke-sa@${PROJECT_ID}.iam.gserviceaccount.com" \
+    --role="roles/secretmanager.secretAccessor"
+done
+
+# Show the API key — you'll paste it into "Groot AI: Set API Key" in VS Code
 gcloud secrets versions access latest --secret=groot-api-key
 ```
 
@@ -135,6 +136,10 @@ gcloud secrets versions access latest --secret=groot-api-key
 gcloud storage buckets create gs://groot-model-cache-${PROJECT_ID} \
   --location=us-central1 \
   --uniform-bucket-level-access
+
+gcloud storage buckets add-iam-policy-binding gs://groot-model-cache-${PROJECT_ID} \
+  --member="serviceAccount:groot-gke-sa@${PROJECT_ID}.iam.gserviceaccount.com" \
+  --role="roles/storage.objectUser"
 ```
 
 ### 5. Create GKE Cluster
@@ -205,8 +210,13 @@ GCS_MODEL_CACHE_BUCKET=groot-model-cache-your-project-id
 ### 2. Deploy
 
 ```bash
-./k8s/deploy.sh
+./k8s/deploy.sh            # everything: namespace + app (not the external LoadBalancer)
+./k8s/deploy.sh render     # only render to k8s/.rendered and run the safety checks
+./k8s/deploy.sh app        # re-apply just the Deployment and internal Service
+./k8s/deploy.sh external   # optional LoadBalancer — needs EXTERNAL_ALLOWED_CIDR in .env
 ```
+
+Prefer GitHub Actions? The **Deploy to GKE** workflow runs the same script from CI with no keys stored in GitHub. See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
 
 This script uses `envsubst` to render the Kubernetes YAML templates with your `.env` values, then applies them via `kubectl`. On first deploy, the autoscaler will provision a GPU node (2-3 min), pull the vLLM container image, and start loading model weights into GPU VRAM (~5 min for 14GB in FP16). Total cold-start: roughly 5-8 minutes.
 
@@ -236,6 +246,9 @@ This script checks if the deployment is scaled to 0 and starts it if needed, the
 ### 5. Test the API
 
 ```bash
+# Quick check: health is open, the API needs the key (expects 200 then 401)
+./k8s/smoke-test.sh
+
 curl http://localhost:8000/v1/chat/completions \
   -H "Content-Type: application/json" \
   -H "Authorization: Bearer $(gcloud secrets versions access latest --secret=groot-api-key)" \
@@ -256,16 +269,14 @@ curl http://localhost:8000/v1/chat/completions \
 # Install dependencies
 pnpm install
 
-# Build the extension
-pnpm run compile
-
-# Package as .vsix
-pnpm run package
-npx @vscode/vsce package --no-dependencies
+# Build and package as .vsix
+pnpm run package:vsix
 
 # Install in VS Code
-code --install-extension groot-ai-0.1.0.vsix
+code --install-extension groot-ai-*.vsix
 ```
+
+You can also download a ready-made `.vsix` from the **groot-ai-vsix** artifact of any green CI run, or from a GitHub Release.
 
 ### 2. Configure Settings
 
@@ -275,28 +286,31 @@ Open VS Code settings (Cmd+, on Mac) and search for "Groot AI":
 |---|---|---|
 | `groot-ai.serverUrl` | `http://localhost:8000` | vLLM server URL |
 | `groot-ai.modelName` | `Qwen/Qwen2.5-Coder-7B-Instruct` | Model name on the server |
-| `groot-ai.apiKey` | *(empty)* | API key from Secret Manager |
 | `groot-ai.maxTokens` | `2048` | Max tokens per response |
 | `groot-ai.temperature` | `0.1` | Sampling temperature |
 | `groot-ai.inlineCompletionsEnabled` | `true` | Enable tab-to-accept completions |
 | `groot-ai.inlineCompletionDebounceMs` | `500` | Debounce delay before triggering completions |
+| `groot-ai.inlineCompletionExclude` | `[]` | Extra glob patterns never sent for completion (added to built-in ones like `.env`, `*.pem`, `id_rsa*`) |
+| `groot-ai.maxContextTokens` | `16384` | Context window; older chat turns are dropped to stay within it |
 | `groot-ai.gke.projectId` | *(empty)* | GCP project ID (for server controls) |
 | `groot-ai.gke.clusterName` | `groot-cluster` | GKE cluster name |
 | `groot-ai.gke.zone` | `us-central1-a` | Cluster zone |
 | `groot-ai.gke.deploymentName` | `groot-vllm` | K8s deployment name |
 | `groot-ai.gke.namespace` | `groot-inference` | K8s namespace |
 
-**Required:** Set `groot-ai.apiKey` to the API key you stored in Secret Manager:
+**Required:** run **Groot AI: Set API Key** from the Command Palette and paste the key from:
 
 ```bash
 gcloud secrets versions access latest --secret=groot-api-key
 ```
 
+The key is kept in VS Code's encrypted secret storage, not in `settings.json`, so it never ends up in Settings Sync or a committed workspace file. If you set the old `groot-ai.apiKey` setting before, it is moved there automatically and removed from settings. `groot-ai.serverUrl` and the `gke.*` settings can only be set in user settings, so a cloned repository can't redirect your prompts or commands. The extension is disabled in untrusted workspaces.
+
 ### 3. Features
 
-**Chat Panel** — Open the Groot AI sidebar to chat with the model. Responses stream in real-time via Server-Sent Events.
+**Chat Panel** — Open the Groot AI sidebar to chat with the model. Responses stream in real-time via Server-Sent Events, and the Stop button cancels a long answer.
 
-**Inline Completions** — As you type, Groot suggests code completions using Fill-in-the-Middle (FIM). Press Tab to accept. Toggle with Cmd+Shift+G.
+**Inline Completions** — As you type, Groot suggests code completions using Fill-in-the-Middle (FIM). Press Tab to accept. Toggle with Cmd+Shift+G. Files that usually hold secrets (`.env`, keys, credentials) are never sent.
 
 **Context Menu** — Select code, right-click, and choose from: Explain Code, Refactor Code, Generate Tests, Fix Errors.
 
@@ -319,7 +333,7 @@ Evening:  ./k8s/stop-server.sh       # Scale to 0, GPU released in ~5 min
           (or use Groot AI: Stop Server from the Command Palette)
 ```
 
-If you leave the server running overnight, it costs roughly $0.70/hr for the L4 GPU node. Scaling to zero drops GPU costs to $0. The GKE control plane and default node pool cost about $5.50/day regardless.
+If you leave the server running overnight, it costs roughly $0.70/hr for the L4 GPU node. Scaling to zero drops GPU costs to $0. The GKE control plane and default node pool cost about $3.40/day regardless (the control plane is covered by GKE's free tier for one zonal cluster per billing account).
 
 ---
 
@@ -333,6 +347,7 @@ groot-ai/
 │   ├── deploy.sh                 # Render templates + kubectl apply
 │   ├── port-forward.sh           # Start server + port forward
 │   ├── stop-server.sh            # Scale to 0 replicas
+│   ├── smoke-test.sh             # Health 200 + API 401 without key
 │   ├── namespace-sa.yaml         # Namespace + Workload Identity SA
 │   ├── deployment.yaml           # vLLM pod spec (init container + GPU)
 │   ├── service.yaml              # Internal ClusterIP service
@@ -342,7 +357,12 @@ groot-ai/
 │   ├── vllmClient.ts             # OpenAI-compatible API client
 │   ├── chatViewProvider.ts       # Webview chat panel with streaming
 │   ├── inlineCompletionProvider.ts  # FIM-based code completions
-│   └── serverControl.ts          # kubectl scale + status bar
+│   ├── serverControl.ts          # kubectl scale + status bar
+│   ├── apiKeyStore.ts            # API key in VS Code SecretStorage
+│   ├── lib/                      # Pure helpers (SSE, HTTP, validation) — unit tested
+│   └── test/                     # unit/ (node:test) and integration/ (VS Code)
+├── .github/workflows/            # CI, CodeQL, Release, manual Deploy to GKE
+├── docs/DEPLOYMENT.md            # CI/CD and deploy guide
 ├── resources/                    # Icons and webview assets
 ├── package.json                  # Extension manifest + configuration
 ├── tsconfig.json                 # TypeScript configuration
@@ -423,7 +443,7 @@ Request increases for `GPUS_ALL_REGIONS` and `NVIDIA_L4_GPUS` at [Quotas page](h
 1. Make sure port-forward is running: `./k8s/port-forward.sh`
 2. Test manually: `curl http://localhost:8000/health`
 3. Check VS Code settings: `groot-ai.serverUrl` should be `http://localhost:8000`
-4. Check API key: `groot-ai.apiKey` must match what's in Secret Manager
+4. Check API key: run **Groot AI: Set API Key** again with the value from Secret Manager (a 401 means the key is wrong)
 
 ### Autoscaler won't provision a node after failures
 
@@ -450,6 +470,18 @@ kubectl logs -n groot-inference -l app=groot -c vllm -f
 # GPU node status
 kubectl get nodes -l cloud.google.com/gke-accelerator=nvidia-l4
 ```
+
+---
+
+## CI/CD
+
+Every push and pull request runs type-check, lint, unit and VS Code integration tests, a dependency audit, CodeQL, ShellCheck and a schema check of the rendered Kubernetes manifests, and builds a downloadable `.vsix`. Publishing a GitHub Release attaches the `.vsix` (and publishes to the Marketplace if a token is set). Deploying to GKE is a manual workflow that signs in with Workload Identity Federation. Setup and day-to-day use: [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
+
+## Security Notes
+
+- vLLM always starts with `--api-key`; the pod refuses to start if the key is missing.
+- Prefer `port-forward`. The external LoadBalancer is plain HTTP, so `deploy.sh external` requires an allowed source range (`EXTERNAL_ALLOWED_CIDR`, never `0.0.0.0/0`). Put HTTPS in front before using it beyond a demo.
+- Containers run with `allowPrivilegeEscalation: false`, all Linux capabilities dropped and the default seccomp profile; the model cache is mounted read-only.
 
 ---
 
