@@ -72,7 +72,7 @@ Open an issue with:
 - VS Code version and OS
 - Steps to reproduce
 - Expected vs actual behavior
-- Any error message shown, and the output of `Groot AI: Check Server Status`
+- Relevant lines from `Groot AI: Show Logs` (the Groot AI output channel; it never contains your API key or code)
 
 ### Suggesting Features
 

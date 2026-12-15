@@ -21,6 +21,9 @@ suite('Groot AI extension', () => {
 			'groot-ai.setApiKey',
 			'groot-ai.clearApiKey',
 			'groot-ai.toggleInlineCompletion',
+			'groot-ai.fixErrors',
+			'groot-ai.askAboutFile',
+			'groot-ai.showLogs',
 		]) {
 			assert.ok(commands.includes(id), `missing command ${id}`);
 		}

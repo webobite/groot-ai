@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import { execFile } from 'child_process';
 import { VllmClient } from './vllmClient';
+import { log } from './log';
 import { GkeConfig, gkeContextName, validateGkeConfig } from './lib/validation';
 
 export type ServerStatus = 'unknown' | 'online' | 'offline' | 'starting' | 'stopping' | 'error';
@@ -20,6 +21,7 @@ const POLL_LIMIT_MS = 30 * 60_000;
 function run(tool: 'gcloud' | 'kubectl', args: string[]): Promise<string> {
   const isWindows = process.platform === 'win32';
   const file = isWindows && tool === 'gcloud' ? 'gcloud.cmd' : tool;
+  log.info(`${tool} ${args.join(' ')}`);
   return new Promise((resolve, reject) => {
     execFile(
       file,
@@ -28,6 +30,7 @@ function run(tool: 'gcloud' | 'kubectl', args: string[]): Promise<string> {
       (err, stdout, stderr) => {
         if (err) {
           const detail = String(stderr || '').trim().split('\n').slice(-3).join(' ');
+          log.error(`${tool} ${args[0]} failed`, detail || err.message);
           reject(new Error(detail || err.message));
         } else {
           resolve(String(stdout));
@@ -148,7 +151,7 @@ export class ServerControl implements vscode.Disposable {
     } catch (err) {
       this.isBusy = false;
       this.setStatus('error');
-      void vscode.window.showErrorMessage(`Groot: failed to start the server. ${errorMessage(err)}`);
+      showErrorWithLogs(`Groot: failed to start the server. ${errorMessage(err)}`);
       return;
     }
 
@@ -192,7 +195,7 @@ export class ServerControl implements vscode.Disposable {
       void vscode.window.showInformationMessage('Groot: server stopped. The GPU node will be released shortly.');
     } catch (err) {
       this.setStatus('error');
-      void vscode.window.showErrorMessage(`Groot: failed to stop the server. ${errorMessage(err)}`);
+      showErrorWithLogs(`Groot: failed to stop the server. ${errorMessage(err)}`);
     } finally {
       this.isBusy = false;
     }
@@ -313,6 +316,9 @@ export class ServerControl implements vscode.Disposable {
   }
 
   private setStatus(status: ServerStatus) {
+    if (status !== this.status) {
+      log.info(`Server status: ${status}`);
+    }
     const icons: Record<ServerStatus, string> = {
       unknown: '$(question)',
       online: '$(check)',
@@ -333,6 +339,15 @@ export class ServerControl implements vscode.Disposable {
     this.statusBarItem.dispose();
     this.statusEmitter.dispose();
   }
+}
+
+/** An error pop-up with a button that opens the Groot AI output channel. */
+function showErrorWithLogs(message: string): void {
+  void vscode.window.showErrorMessage(message, 'Show Logs').then((choice) => {
+    if (choice === 'Show Logs') {
+      log.show();
+    }
+  });
 }
 
 function errorMessage(err: unknown): string {
