@@ -1,192 +1,264 @@
 import * as vscode from 'vscode';
-import { exec } from 'child_process';
-import { promisify } from 'util';
+import { execFile } from 'child_process';
+import { VllmClient } from './vllmClient';
+import { GkeConfig, gkeContextName, validateGkeConfig } from './lib/validation';
 
-const execAsync = promisify(exec);
+export type ServerStatus = 'unknown' | 'online' | 'offline' | 'starting' | 'stopping' | 'error';
+
+const COMMAND_TIMEOUT_MS = 60_000;
+const POLL_INTERVAL_MS = 15_000;
+const POLL_LIMIT_MS = 30 * 60_000;
+
+/**
+ * Run a CLI tool with an argument array. No shell is involved, so values
+ * from settings can never be interpreted as shell syntax.
+ *
+ * On Windows gcloud is a .cmd script, which Node can only start through a
+ * shell. Every value we pass is checked by validateGkeConfig first, and those
+ * patterns allow only letters, digits and '-', so that path is safe too.
+ */
+function run(tool: 'gcloud' | 'kubectl', args: string[]): Promise<string> {
+  const isWindows = process.platform === 'win32';
+  const file = isWindows && tool === 'gcloud' ? 'gcloud.cmd' : tool;
+  return new Promise((resolve, reject) => {
+    execFile(
+      file,
+      args,
+      { timeout: COMMAND_TIMEOUT_MS, windowsHide: true, shell: isWindows && tool === 'gcloud' },
+      (err, stdout, stderr) => {
+        if (err) {
+          const detail = String(stderr || '').trim().split('\n').slice(-3).join(' ');
+          reject(new Error(detail || err.message));
+        } else {
+          resolve(String(stdout));
+        }
+      }
+    );
+  });
+}
 
 /**
  * Controls the GKE inference server (start/stop) directly from VS Code.
- * 
+ *
  * HOW IT WORKS:
- * Instead of SSHing into a server, we use `kubectl` to scale the
- * Kubernetes deployment up (replicas=1) or down (replicas=0).
- * Scaling to 0 releases the GPU node back to GKE's autoscaler,
- * which terminates the Spot VM — so you stop paying within minutes.
- * Scaling to 1 triggers the autoscaler to provision a new GPU node,
- * pull the container image, and start serving. This takes 3-7 minutes
- * depending on image caching.
- * 
+ * We use `kubectl` to scale the Kubernetes deployment up (replicas=1) or
+ * down (replicas=0). Scaling to 0 lets GKE's autoscaler remove the GPU
+ * node, so you stop paying for it within minutes. Scaling to 1 makes the
+ * autoscaler provision a GPU node, pull the image and load the model,
+ * which takes several minutes.
+ *
  * PREREQUISITES:
  * - gcloud CLI installed and authenticated
  * - kubectl installed
- * - GKE cluster credentials fetched:
- *   gcloud container clusters get-credentials <cluster> --zone <zone>
  */
-export class ServerControl {
-  private statusBarItem: vscode.StatusBarItem;
+export class ServerControl implements vscode.Disposable {
+  private readonly statusBarItem: vscode.StatusBarItem;
+  private readonly statusEmitter = new vscode.EventEmitter<ServerStatus>();
+  readonly onDidChangeStatus = this.statusEmitter.event;
+  private status: ServerStatus = 'unknown';
   private isChecking = false;
+  private isBusy = false;
 
-  constructor() {
-    // Create a status bar item on the bottom bar
-    this.statusBarItem = vscode.window.createStatusBarItem(
-      vscode.StatusBarAlignment.Left,
-      100
-    );
+  constructor(private readonly client: VllmClient) {
+    this.statusBarItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 100);
     this.statusBarItem.command = 'groot-ai.serverStatus';
     this.setStatus('unknown');
     this.statusBarItem.show();
   }
 
-  private getConfig() {
+  get currentStatus(): ServerStatus {
+    return this.status;
+  }
+
+  private getConfig(): GkeConfig {
     const config = vscode.workspace.getConfiguration('groot-ai');
     return {
-      projectId: config.get<string>('gke.projectId', ''),
-      clusterName: config.get<string>('gke.clusterName', 'groot-cluster'),
-      zone: config.get<string>('gke.zone', 'us-central1-a'),
-      deploymentName: config.get<string>('gke.deploymentName', 'groot-vllm'),
-      namespace: config.get<string>('gke.namespace', 'groot-inference'),
+      projectId: config.get<string>('gke.projectId', '').trim(),
+      clusterName: config.get<string>('gke.clusterName', 'groot-cluster').trim(),
+      zone: config.get<string>('gke.zone', 'us-central1-a').trim(),
+      deploymentName: config.get<string>('gke.deploymentName', 'groot-vllm').trim(),
+      namespace: config.get<string>('gke.namespace', 'groot-inference').trim(),
     };
   }
 
+  /** kubectl arguments that pin the right cluster when we know which one it is. */
+  private kubectlTarget(config: GkeConfig): string[] {
+    const target = ['-n', config.namespace];
+    if (config.projectId) {
+      target.push('--context', gkeContextName(config));
+    }
+    return target;
+  }
+
+  private reportInvalid(problems: string[]): void {
+    this.setStatus('error');
+    void vscode.window.showErrorMessage(`Groot: fix your settings first. ${problems.join('; ')}.`);
+  }
+
   /**
-   * Scale the deployment to 1 replica, which triggers:
-   * 1. GKE cluster autoscaler provisions a GPU node (if none available)
-   * 2. Node pulls the vLLM container image
-   * 3. vLLM loads model weights into GPU VRAM
-   * 4. Server starts accepting requests
-   * 
-   * Total cold-start time: ~3-7 min (GPU provisioning + model loading)
+   * Scale the deployment to 1 replica, then wait until it is ready.
    */
   async startServer(): Promise<void> {
-    const config = this.getConfig();
+    if (this.isBusy) {
+      void vscode.window.showInformationMessage('Groot: a start or stop is already in progress.');
+      return;
+    }
 
+    let config = this.getConfig();
     if (!config.projectId) {
       const input = await vscode.window.showInputBox({
         prompt: 'Enter your GCP Project ID',
-        placeHolder: 'groot-dev',
+        placeHolder: 'my-project-123456',
+        ignoreFocusOut: true,
+        validateInput: (v) =>
+          validateGkeConfig({ ...config, projectId: v.trim() }, true).some((p) => p.includes('projectId'))
+            ? 'Not a valid GCP project ID'
+            : undefined,
       });
-      if (input) {
-        await vscode.workspace
-          .getConfiguration('groot-ai')
-          .update('gke.projectId', input, vscode.ConfigurationTarget.Global);
-      } else {
+      if (!input) {
         return;
       }
+      await vscode.workspace
+        .getConfiguration('groot-ai')
+        .update('gke.projectId', input.trim(), vscode.ConfigurationTarget.Global);
+      // Use the value just entered, not the stale configuration snapshot.
+      config = { ...config, projectId: input.trim() };
     }
 
+    const problems = validateGkeConfig(config, true);
+    if (problems.length > 0) {
+      this.reportInvalid(problems);
+      return;
+    }
+
+    this.isBusy = true;
     this.setStatus('starting');
+    try {
+      await run('gcloud', [
+        'container',
+        'clusters',
+        'get-credentials',
+        config.clusterName,
+        '--zone',
+        config.zone,
+        '--project',
+        config.projectId,
+      ]);
+      await run('kubectl', ['scale', 'deployment', config.deploymentName, '--replicas=1', ...this.kubectlTarget(config)]);
+    } catch (err) {
+      this.isBusy = false;
+      this.setStatus('error');
+      void vscode.window.showErrorMessage(`Groot: failed to start the server. ${errorMessage(err)}`);
+      return;
+    }
 
     try {
-      // Ensure we have the right cluster credentials
-      await this.runCommand(
-        `gcloud container clusters get-credentials ${config.clusterName} ` +
-        `--zone ${config.zone} --project ${config.projectId}`
-      );
-
-      // Scale up the deployment
-      await this.runCommand(
-        `kubectl scale deployment ${config.deploymentName} ` +
-        `--replicas=1 -n ${config.namespace}`
-      );
-
-      vscode.window.showInformationMessage(
-        'Groot: Inference server starting... This takes 3-7 minutes for GPU provisioning and model loading.'
-      );
-
-      // Start polling for readiness
-      this.pollUntilReady();
-    } catch (err: any) {
-      this.setStatus('error');
-      vscode.window.showErrorMessage(`Groot: Failed to start server — ${err.message}`);
+      await this.pollUntilReady(config);
+    } finally {
+      this.isBusy = false;
     }
   }
 
   /**
-   * Scale the deployment to 0 replicas.
-   * The GKE autoscaler will drain and remove the GPU node,
-   * stopping all GPU charges within a few minutes.
+   * Scale the deployment to 0 replicas. The autoscaler then drains and
+   * removes the GPU node.
    */
   async stopServer(): Promise<void> {
+    if (this.isBusy) {
+      void vscode.window.showInformationMessage('Groot: a start or stop is already in progress.');
+      return;
+    }
     const config = this.getConfig();
+    const problems = validateGkeConfig(config, false);
+    if (problems.length > 0) {
+      this.reportInvalid(problems);
+      return;
+    }
 
     const confirm = await vscode.window.showWarningMessage(
-      'Stop the Groot inference server? This will terminate the GPU node and save costs.',
-      'Stop Server',
-      'Cancel'
+      'Stop the Groot inference server? This releases the GPU node and stops GPU charges.',
+      { modal: true },
+      'Stop Server'
     );
-
     if (confirm !== 'Stop Server') {
       return;
     }
 
+    this.isBusy = true;
     this.setStatus('stopping');
-
     try {
-      await this.runCommand(
-        `kubectl scale deployment ${config.deploymentName} ` +
-        `--replicas=0 -n ${config.namespace}`
-      );
-
+      await run('kubectl', ['scale', 'deployment', config.deploymentName, '--replicas=0', ...this.kubectlTarget(config)]);
       this.setStatus('offline');
-      vscode.window.showInformationMessage(
-        'Groot: Server stopped. GPU node will be released shortly.'
-      );
-    } catch (err: any) {
+      void vscode.window.showInformationMessage('Groot: server stopped. The GPU node will be released shortly.');
+    } catch (err) {
       this.setStatus('error');
-      vscode.window.showErrorMessage(`Groot: Failed to stop server — ${err.message}`);
+      void vscode.window.showErrorMessage(`Groot: failed to stop the server. ${errorMessage(err)}`);
+    } finally {
+      this.isBusy = false;
     }
   }
 
-  /**
-   * Check current server status by querying the deployment replicas
-   * and hitting the health endpoint.
-   */
-  async checkStatus(): Promise<void> {
-    if (this.isChecking) return;
-    this.isChecking = true;
+  /** Read desired and ready replicas from the cluster. */
+  private async readReplicas(config: GkeConfig): Promise<{ desired: number; ready: number }> {
+    const out = await run('kubectl', [
+      'get',
+      'deployment',
+      config.deploymentName,
+      ...this.kubectlTarget(config),
+      '-o',
+      'jsonpath={.spec.replicas} {.status.readyReplicas}',
+    ]);
+    const [desired, ready] = out.trim().split(/\s+/).map((v) => parseInt(v, 10));
+    return { desired: Number.isFinite(desired) ? desired : 0, ready: Number.isFinite(ready) ? ready : 0 };
+  }
 
-    const config = this.getConfig();
+  /**
+   * Check the server status. With quiet=true (used at startup) only the
+   * status bar changes; no notifications are shown.
+   */
+  async checkStatus(quiet = false): Promise<void> {
+    if (this.isChecking || this.isBusy) {
+      return;
+    }
+    this.isChecking = true;
+    const notify = (message: string) => {
+      if (!quiet) {
+        void vscode.window.showInformationMessage(message);
+      }
+    };
 
     try {
-      // Check deployment replica count
-      const { stdout } = await this.runCommand(
-        `kubectl get deployment ${config.deploymentName} -n ${config.namespace} ` +
-        `-o jsonpath='{.status.readyReplicas}'`
-      );
-
-      const readyReplicas = parseInt(stdout.replace(/'/g, ''), 10);
-
-      if (isNaN(readyReplicas) || readyReplicas === 0) {
-        this.setStatus('offline');
-        vscode.window.showInformationMessage('Groot: Server is offline');
-      } else {
-        this.setStatus('online');
-        vscode.window.showInformationMessage(
-          `Groot: Server is online (${readyReplicas} replica${readyReplicas > 1 ? 's' : ''} ready)`
-        );
-      }
-    } catch {
-      // kubectl not configured or cluster unreachable — try HTTP health check
-      try {
-        const serverUrl = vscode.workspace
-          .getConfiguration('groot-ai')
-          .get<string>('serverUrl', 'http://localhost:8000');
-
-        const { VllmClient } = await import('./vllmClient.js');
-        const client = new VllmClient();
-        const health = await client.healthCheck();
-
-        if (health.ok) {
-          this.setStatus('online');
-          vscode.window.showInformationMessage(
-            `Groot: Server is online. Models: ${health.models?.join(', ')}`
-          );
-        } else {
-          this.setStatus('offline');
-          vscode.window.showInformationMessage('Groot: Server is offline');
+      const config = this.getConfig();
+      const problems = validateGkeConfig(config, false);
+      if (problems.length === 0) {
+        try {
+          const { desired, ready } = await this.readReplicas(config);
+          if (ready > 0) {
+            this.setStatus('online');
+            notify(`Groot: server is online (${ready} replica${ready > 1 ? 's' : ''} ready).`);
+          } else if (desired > 0) {
+            this.setStatus('starting');
+            notify('Groot: server is starting (waiting for the GPU node and model).');
+          } else {
+            this.setStatus('offline');
+            notify('Groot: server is offline (scaled to 0).');
+          }
+          return;
+        } catch {
+          // kubectl missing or cluster unreachable: fall back to HTTP below.
         }
-      } catch {
+      } else if (!quiet) {
+        this.reportInvalid(problems);
+        return;
+      }
+
+      const health = await this.client.healthCheck();
+      if (health.ok) {
+        this.setStatus('online');
+        notify(`Groot: server is online. Models: ${health.models?.join(', ') || 'unknown'}`);
+      } else {
         this.setStatus('offline');
+        notify('Groot: server is offline or not reachable.');
       }
     } finally {
       this.isChecking = false;
@@ -194,35 +266,54 @@ export class ServerControl {
   }
 
   /**
-   * Poll the server every 30 seconds until it responds.
-   * Called after startServer to give the user feedback
-   * when the cold start finishes.
+   * Poll the deployment until a replica is ready, showing progress the user
+   * can cancel. Uses kubectl (not the HTTP endpoint), because the API is
+   * only reachable through port-forward, which may not be running yet.
    */
-  private async pollUntilReady(maxAttempts = 20): Promise<void> {
-    const { VllmClient } = await import('./vllmClient.js');
-    const client = new VllmClient();
-
-    for (let i = 0; i < maxAttempts; i++) {
-      await new Promise((resolve) => setTimeout(resolve, 30000));
-
-      const health = await client.healthCheck();
-      if (health.ok) {
-        this.setStatus('online');
-        vscode.window.showInformationMessage(
-          'Groot: Inference server is ready! Models: ' + (health.models?.join(', ') || 'unknown')
-        );
-        return;
+  private async pollUntilReady(config: GkeConfig): Promise<void> {
+    const ready = await vscode.window.withProgress(
+      {
+        location: vscode.ProgressLocation.Notification,
+        title: 'Groot: starting the inference server (GPU node + model load, usually 5 to 10 minutes)',
+        cancellable: true,
+      },
+      async (_progress, token) => {
+        const deadline = Date.now() + POLL_LIMIT_MS;
+        while (Date.now() < deadline && !token.isCancellationRequested) {
+          try {
+            const { ready: count } = await this.readReplicas(config);
+            if (count > 0) {
+              return true;
+            }
+          } catch {
+            // Transient errors while the node comes up are expected.
+          }
+          await sleep(POLL_INTERVAL_MS, token);
+        }
+        return token.isCancellationRequested ? undefined : false;
       }
-    }
-
-    this.setStatus('error');
-    vscode.window.showWarningMessage(
-      'Groot: Server did not become ready after 10 minutes. Check GKE console for issues.'
     );
+
+    if (ready === true) {
+      this.setStatus('online');
+      const health = await this.client.healthCheck();
+      void vscode.window.showInformationMessage(
+        health.ok
+          ? `Groot: the inference server is ready. Models: ${health.models?.join(', ') || 'unknown'}`
+          : 'Groot: the inference server is ready. Run ./k8s/port-forward.sh to connect.'
+      );
+    } else if (ready === false) {
+      this.setStatus('error');
+      void vscode.window.showWarningMessage(
+        'Groot: the server did not become ready within 30 minutes. Check the pod with kubectl describe pod.'
+      );
+    } else {
+      this.setStatus('starting');
+    }
   }
 
-  private setStatus(status: 'unknown' | 'online' | 'offline' | 'starting' | 'stopping' | 'error') {
-    const icons: Record<string, string> = {
+  private setStatus(status: ServerStatus) {
+    const icons: Record<ServerStatus, string> = {
       unknown: '$(question)',
       online: '$(check)',
       offline: '$(circle-slash)',
@@ -230,23 +321,32 @@ export class ServerControl {
       stopping: '$(sync~spin)',
       error: '$(error)',
     };
-    const colors: Record<string, string | undefined> = {
-      online: 'statusBarItem.prominentForeground',
-      error: 'statusBarItem.errorForeground',
-    };
-
+    this.status = status;
     this.statusBarItem.text = `${icons[status]} Groot`;
-    this.statusBarItem.tooltip = `Groot AI Server: ${status}`;
-    this.statusBarItem.backgroundColor = status === 'error'
-      ? new vscode.ThemeColor('statusBarItem.errorBackground')
-      : undefined;
-  }
-
-  private runCommand(cmd: string): Promise<{ stdout: string; stderr: string }> {
-    return execAsync(cmd, { timeout: 30000 });
+    this.statusBarItem.tooltip = `Groot AI server: ${status}. Click to refresh.`;
+    this.statusBarItem.backgroundColor =
+      status === 'error' ? new vscode.ThemeColor('statusBarItem.errorBackground') : undefined;
+    this.statusEmitter.fire(status);
   }
 
   dispose() {
     this.statusBarItem.dispose();
+    this.statusEmitter.dispose();
   }
+}
+
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+function sleep(ms: number, token: vscode.CancellationToken): Promise<void> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(done, ms);
+    const sub = token.onCancellationRequested(done);
+    function done() {
+      clearTimeout(timer);
+      sub.dispose();
+      resolve();
+    }
+  });
 }

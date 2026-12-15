@@ -1,126 +1,97 @@
 import * as vscode from 'vscode';
+import { ApiKeyStore, promptForApiKey } from './apiKeyStore';
 import { ChatViewProvider } from './chatViewProvider';
-import { InlineCompletionProvider } from './inlineCompletionProvider';
+import { INLINE_SELECTOR, InlineCompletionProvider } from './inlineCompletionProvider';
 import { ServerControl } from './serverControl';
+import { VllmClient } from './vllmClient';
 
 /**
  * Extension entry point.
- * 
+ *
  * VS Code calls activate() when any activation event fires.
  * We registered "onStartupFinished" in package.json, which means
- * this runs after VS Code has fully loaded — not on every window
- * open, but early enough that the sidebar and completions are ready
- * when the user needs them.
- * 
+ * this runs after VS Code has fully loaded, early enough that the sidebar
+ * and completions are ready when the user needs them.
+ *
  * Every disposable (commands, providers, UI elements) is pushed
  * into context.subscriptions so VS Code cleans them up automatically
  * when the extension deactivates.
  */
-export function activate(context: vscode.ExtensionContext) {
-  console.log('Groot AI: Extension activated');
+export async function activate(context: vscode.ExtensionContext) {
+  // --- Secrets ---
+  const apiKeys = new ApiKeyStore(context.secrets);
+  context.subscriptions.push(apiKeys);
+  try {
+    await apiKeys.migrateFromSettings();
+  } catch {
+    // Migration is best-effort; the user can always run "Set API Key".
+  }
+
+  const client = new VllmClient(apiKeys);
 
   // --- Chat Sidebar ---
-  const chatProvider = new ChatViewProvider(context.extensionUri);
+  const chatProvider = new ChatViewProvider(context.extensionUri, client);
   context.subscriptions.push(
-    vscode.window.registerWebviewViewProvider(
-      ChatViewProvider.viewType,
-      chatProvider,
-      { webviewOptions: { retainContextWhenHidden: true } }
-    )
+    vscode.window.registerWebviewViewProvider(ChatViewProvider.viewType, chatProvider, {
+      webviewOptions: { retainContextWhenHidden: true },
+    })
   );
 
   // --- Inline Completions ---
-  const inlineProvider = new InlineCompletionProvider();
+  // Only real files and untitled buffers: not output panels, git commit
+  // boxes, settings editors or other virtual documents.
   context.subscriptions.push(
-    vscode.languages.registerInlineCompletionItemProvider(
-      { pattern: '**' },  // All file types
-      inlineProvider
-    )
+    vscode.languages.registerInlineCompletionItemProvider(INLINE_SELECTOR, new InlineCompletionProvider(client))
   );
 
   // --- Server Control ---
-  const serverControl = new ServerControl();
+  const serverControl = new ServerControl(client);
   context.subscriptions.push(serverControl);
 
-  // --- Register Commands ---
+  // --- Commands ---
+  const register = (id: string, handler: () => unknown) =>
+    context.subscriptions.push(vscode.commands.registerCommand(id, handler));
 
-  // Chat commands
-  context.subscriptions.push(
-    vscode.commands.registerCommand('groot-ai.sendMessage', () => {
-      // Triggered via keybinding — the webview handles the actual send
-    })
+  register('groot-ai.newChat', () => chatProvider.clearChat());
+
+  register('groot-ai.explainCode', () =>
+    sendSelectedCodeToChat(chatProvider, 'Explain this code in detail. What does it do, and why?')
+  );
+  register('groot-ai.refactorCode', () =>
+    sendSelectedCodeToChat(
+      chatProvider,
+      'Refactor this code to be cleaner, more readable, and follow best practices. Show the improved version.'
+    )
+  );
+  register('groot-ai.generateTests', () =>
+    sendSelectedCodeToChat(chatProvider, 'Generate comprehensive unit tests for this code. Include edge cases.')
+  );
+  register('groot-ai.fixErrors', () =>
+    sendSelectedCodeToChat(chatProvider, 'Find and fix any bugs or errors in this code. Explain what was wrong.')
   );
 
-  context.subscriptions.push(
-    vscode.commands.registerCommand('groot-ai.newChat', () => {
-      chatProvider.clearChat();
-    })
-  );
+  register('groot-ai.startServer', () => serverControl.startServer());
+  register('groot-ai.stopServer', () => serverControl.stopServer());
+  register('groot-ai.serverStatus', () => serverControl.checkStatus());
 
-  // Context menu commands — grab selected code and send to chat
-  context.subscriptions.push(
-    vscode.commands.registerCommand('groot-ai.explainCode', () => {
-      sendSelectedCodeToChat(chatProvider, 'Explain this code in detail. What does it do, and why?');
-    })
-  );
+  register('groot-ai.setApiKey', () => promptForApiKey(apiKeys));
+  register('groot-ai.clearApiKey', async () => {
+    await apiKeys.clear();
+    void vscode.window.showInformationMessage('Groot AI: API key removed from secure storage.');
+  });
 
-  context.subscriptions.push(
-    vscode.commands.registerCommand('groot-ai.refactorCode', () => {
-      sendSelectedCodeToChat(chatProvider, 'Refactor this code to be cleaner, more readable, and follow best practices. Show the improved version.');
-    })
-  );
+  // Read the setting each time so the toggle never drifts from settings.json.
+  register('groot-ai.toggleInlineCompletion', async () => {
+    const config = vscode.workspace.getConfiguration('groot-ai');
+    const enabled = !config.get<boolean>('inlineCompletionsEnabled', true);
+    await config.update('inlineCompletionsEnabled', enabled, vscode.ConfigurationTarget.Global);
+    void vscode.window.showInformationMessage(`Groot AI: Inline completions ${enabled ? 'enabled' : 'disabled'}`);
+  });
 
-  context.subscriptions.push(
-    vscode.commands.registerCommand('groot-ai.generateTests', () => {
-      sendSelectedCodeToChat(chatProvider, 'Generate comprehensive unit tests for this code. Include edge cases.');
-    })
-  );
-
-  context.subscriptions.push(
-    vscode.commands.registerCommand('groot-ai.fixErrors', () => {
-      sendSelectedCodeToChat(chatProvider, 'Find and fix any bugs or errors in this code. Explain what was wrong.');
-    })
-  );
-
-  // Server control commands
-  context.subscriptions.push(
-    vscode.commands.registerCommand('groot-ai.startServer', () => {
-      serverControl.startServer();
-    })
-  );
-
-  context.subscriptions.push(
-    vscode.commands.registerCommand('groot-ai.stopServer', () => {
-      serverControl.stopServer();
-    })
-  );
-
-  context.subscriptions.push(
-    vscode.commands.registerCommand('groot-ai.serverStatus', () => {
-      serverControl.checkStatus();
-    })
-  );
-
-  // Toggle inline completions
-  let inlineEnabled = vscode.workspace
-    .getConfiguration('groot-ai')
-    .get<boolean>('inlineCompletionsEnabled', true);
-
-  context.subscriptions.push(
-    vscode.commands.registerCommand('groot-ai.toggleInlineCompletion', () => {
-      inlineEnabled = !inlineEnabled;
-      vscode.workspace
-        .getConfiguration('groot-ai')
-        .update('inlineCompletionsEnabled', inlineEnabled, vscode.ConfigurationTarget.Global);
-      vscode.window.showInformationMessage(
-        `Groot AI: Inline completions ${inlineEnabled ? 'enabled' : 'disabled'}`
-      );
-    })
-  );
-
-  // --- Initial health check ---
-  // Run a quiet health check on startup to set the status bar indicator
-  setTimeout(() => serverControl.checkStatus(), 5000);
+  // --- Initial status check ---
+  // Quiet: updates the status bar only, no pop-ups on every launch.
+  const startupCheck = setTimeout(() => void serverControl.checkStatus(true), 5000);
+  context.subscriptions.push({ dispose: () => clearTimeout(startupCheck) });
 }
 
 /**
@@ -130,24 +101,21 @@ export function activate(context: vscode.ExtensionContext) {
 function sendSelectedCodeToChat(chatProvider: ChatViewProvider, prompt: string) {
   const editor = vscode.window.activeTextEditor;
   if (!editor) {
-    vscode.window.showWarningMessage('No active editor');
+    void vscode.window.showWarningMessage('No active editor');
     return;
   }
 
-  const selection = editor.selection;
-  const selectedText = editor.document.getText(selection);
-
+  const selectedText = editor.document.getText(editor.selection);
   if (!selectedText) {
-    vscode.window.showWarningMessage('No code selected');
+    void vscode.window.showWarningMessage('No code selected');
     return;
   }
 
   const language = editor.document.languageId;
   const message = `${prompt}\n\n\`\`\`${language}\n${selectedText}\n\`\`\``;
-
-  chatProvider.sendMessage(message);
+  return chatProvider.sendMessage(message);
 }
 
 export function deactivate() {
-  console.log('Groot AI: Extension deactivated');
+  // Nothing to clean up beyond context.subscriptions.
 }

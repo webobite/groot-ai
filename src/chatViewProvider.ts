@@ -1,5 +1,7 @@
 import * as vscode from 'vscode';
-import { VllmClient, ChatMessage } from './vllmClient';
+import * as crypto from 'crypto';
+import { VllmClient } from './vllmClient';
+import { ChatMessage, trimHistory } from './lib/history';
 
 /**
  * Webview provider for the Groot AI chat sidebar.
@@ -15,15 +17,26 @@ import { VllmClient, ChatMessage } from './vllmClient';
  *   - Extension → Webview: panel.webview.postMessage(msg)
  *   - Webview → Extension: vscode.postMessage(msg)
  */
+const SYSTEM_PROMPT =
+  'You are Groot AI, an expert coding assistant. You help with code generation, debugging, refactoring, and explanation. ' +
+  'Always provide clear, well-commented code. When showing code, use markdown code blocks with the appropriate language tag. ' +
+  'Be concise but thorough.';
+
+/** Tokens kept free for the answer and for the estimate being rough. */
+const RESPONSE_MARGIN_TOKENS = 512;
+
 export class ChatViewProvider implements vscode.WebviewViewProvider {
   public static readonly viewType = 'groot-ai.chatView';
   private webviewView?: vscode.WebviewView;
   private chatHistory: ChatMessage[] = [];
-  private client: VllmClient;
+  private busy = false;
+  private currentRequest?: vscode.CancellationTokenSource;
+  private viewReady?: { promise: Promise<void>; resolve: () => void };
 
-  constructor(private readonly extensionUri: vscode.Uri) {
-    this.client = new VllmClient();
-  }
+  constructor(
+    private readonly extensionUri: vscode.Uri,
+    private readonly client: VllmClient
+  ) {}
 
   /**
    * Called by VS Code when the sidebar panel becomes visible.
@@ -43,36 +56,77 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
     webviewView.webview.html = this.getWebviewHtml(webviewView.webview);
 
-    // Handle messages from the webview
-    webviewView.webview.onDidReceiveMessage(async (message) => {
-      switch (message.type) {
+    // Handle messages from the webview. Treat every field as untrusted input.
+    webviewView.webview.onDidReceiveMessage(async (message: unknown) => {
+      if (!message || typeof message !== 'object') {
+        return;
+      }
+      const msg = message as { type?: unknown; text?: unknown; code?: unknown };
+      switch (msg.type) {
         case 'sendMessage':
-          await this.handleUserMessage(message.text);
+          if (typeof msg.text === 'string' && msg.text.trim()) {
+            await this.handleUserMessage(msg.text);
+          }
+          break;
+        case 'stopGeneration':
+          this.currentRequest?.cancel();
           break;
         case 'clearChat':
-          this.chatHistory = [];
+          this.clearChat();
           break;
         case 'insertCode':
-          this.insertCodeInEditor(message.code);
+          if (typeof msg.code === 'string') {
+            await this.insertCodeInEditor(msg.code);
+          }
           break;
         case 'copyCode':
-          await vscode.env.clipboard.writeText(message.code);
-          vscode.window.showInformationMessage('Code copied to clipboard');
+          if (typeof msg.code === 'string') {
+            await vscode.env.clipboard.writeText(msg.code);
+            void vscode.window.showInformationMessage('Code copied to clipboard');
+          }
           break;
       }
     });
+
+    webviewView.onDidDispose(() => {
+      this.webviewView = undefined;
+      this.viewReady = undefined;
+      this.currentRequest?.cancel();
+    });
+
+    this.viewReady?.resolve();
+  }
+
+  /** Open the chat view (if needed) and wait until it can receive messages. */
+  private async ensureView(): Promise<boolean> {
+    if (this.webviewView) {
+      this.webviewView.show?.(true);
+      return true;
+    }
+    if (!this.viewReady) {
+      let resolve: () => void = () => undefined;
+      const promise = new Promise<void>((r) => (resolve = r));
+      this.viewReady = { promise, resolve };
+    }
+    await vscode.commands.executeCommand(`${ChatViewProvider.viewType}.focus`);
+    const timeout = new Promise<void>((r) => setTimeout(r, 5000));
+    await Promise.race([this.viewReady.promise, timeout]);
+    return this.webviewView !== undefined;
   }
 
   /**
    * Send a message programmatically (from context menu commands).
    */
   async sendMessage(text: string) {
-    if (this.webviewView) {
-      // Make the sidebar visible
-      this.webviewView.show?.(true);
-      // Post the message to the webview to show in the UI
-      this.webviewView.webview.postMessage({ type: 'userMessage', text });
+    if (this.busy) {
+      void vscode.window.showInformationMessage('Groot is still answering. Stop it or wait for it to finish.');
+      return;
     }
+    if (!(await this.ensureView())) {
+      void vscode.window.showErrorMessage('Groot: could not open the chat view.');
+      return;
+    }
+    this.webviewView?.webview.postMessage({ type: 'userMessage', text });
     await this.handleUserMessage(text);
   }
 
@@ -80,8 +134,18 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
    * Clear chat history and UI.
    */
   clearChat() {
+    this.currentRequest?.cancel();
     this.chatHistory = [];
     this.webviewView?.webview.postMessage({ type: 'clearChat' });
+  }
+
+  /** The history to send, trimmed to fit the model's context window. */
+  private historyForRequest(): ChatMessage[] {
+    const config = vscode.workspace.getConfiguration('groot-ai');
+    const contextTokens = config.get<number>('maxContextTokens', 16384);
+    const maxTokens = config.get<number>('maxTokens', 2048);
+    const budget = Math.max(1024, contextTokens - maxTokens - RESPONSE_MARGIN_TOKENS);
+    return trimHistory(this.chatHistory, budget);
   }
 
   /**
@@ -89,72 +153,83 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
    * the response from vLLM, and update the webview in real-time.
    */
   private async handleUserMessage(text: string) {
-    // Add system prompt if this is the first message
-    if (this.chatHistory.length === 0) {
-      this.chatHistory.push({
-        role: 'system',
-        content: `You are Groot AI, an expert coding assistant. You help with code generation, debugging, refactoring, and explanation. Always provide clear, well-commented code. When showing code, use markdown code blocks with the appropriate language tag. Be concise but thorough.`,
-      });
+    if (this.busy) {
+      return;
     }
+    this.busy = true;
 
-    // Add user message
-    this.chatHistory.push({ role: 'user', content: text });
+    if (this.chatHistory.length === 0) {
+      this.chatHistory.push({ role: 'system', content: SYSTEM_PROMPT });
+    }
+    const userMessage: ChatMessage = { role: 'user', content: text };
+    this.chatHistory.push(userMessage);
 
-    // Tell webview we're starting a response
+    const request = new vscode.CancellationTokenSource();
+    this.currentRequest = request;
     this.webviewView?.webview.postMessage({ type: 'responseStart' });
 
     try {
-      const fullResponse = await this.client.chatCompletion(
-        this.chatHistory,
-        (token) => {
-          // Stream each token to the webview
-          this.webviewView?.webview.postMessage({
-            type: 'responseToken',
-            token,
-          });
-        }
+      const result = await this.client.chatCompletion(
+        this.historyForRequest(),
+        (token) => this.webviewView?.webview.postMessage({ type: 'responseToken', token }),
+        request.token
       );
 
-      // Add assistant response to history
-      this.chatHistory.push({ role: 'assistant', content: fullResponse });
-
-      // Signal completion
-      this.webviewView?.webview.postMessage({ type: 'responseEnd' });
-    } catch (err: any) {
+      if (result.text) {
+        this.chatHistory.push({ role: 'assistant', content: result.text });
+      } else {
+        // Nothing came back (stopped straight away): forget the question too.
+        this.removeMessage(userMessage);
+      }
+      this.webviewView?.webview.postMessage({ type: 'responseEnd', cancelled: result.cancelled });
+    } catch (err) {
+      // Don't keep a question that never got an answer in the history.
+      this.removeMessage(userMessage);
       this.webviewView?.webview.postMessage({
         type: 'responseError',
-        error: err.message || 'Failed to connect to inference server',
+        error: err instanceof Error ? err.message : 'Failed to connect to inference server',
       });
+    } finally {
+      request.dispose();
+      if (this.currentRequest === request) {
+        this.currentRequest = undefined;
+      }
+      this.busy = false;
+    }
+  }
+
+  private removeMessage(message: ChatMessage) {
+    const index = this.chatHistory.lastIndexOf(message);
+    if (index >= 0) {
+      this.chatHistory.splice(index, 1);
     }
   }
 
   /**
    * Insert code from a chat response into the active editor.
    */
-  private insertCodeInEditor(code: string) {
+  private async insertCodeInEditor(code: string) {
     const editor = vscode.window.activeTextEditor;
-    if (editor) {
-      editor.edit((editBuilder) => {
-        editBuilder.insert(editor.selection.active, code);
-      });
-    } else {
-      vscode.window.showWarningMessage('No active editor to insert code into');
+    if (!editor) {
+      void vscode.window.showWarningMessage('No active editor to insert code into');
+      return;
     }
+    await editor.edit((editBuilder) => {
+      editBuilder.replace(editor.selection, code);
+    });
   }
 
   /**
    * Build the webview HTML.
-   * 
+   *
    * WHY inline HTML: VS Code webviews are sandboxed iframes. External
    * resources require explicit CSP configuration and URI conversion.
    * For a self-contained chat UI, inlining everything is simpler and
-   * more reliable. The HTML includes the full chat interface with:
-   * - Message rendering with code block detection
-   * - Streaming token display
-   * - Copy/Insert buttons on code blocks
-   * - Auto-scroll and keyboard shortcuts
+   * more reliable. The CSP allows only scripts and styles carrying this
+   * render's nonce, so inline event handlers (onclick="...") are blocked;
+   * all clicks are handled by listeners inside the nonce script.
    */
-  private getWebviewHtml(webview: vscode.Webview): string {
+  private getWebviewHtml(_webview: vscode.Webview): string {
     const nonce = getNonce();
 
     return /*html*/ `<!DOCTYPE html>
@@ -364,6 +439,16 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       opacity: 0.5;
       cursor: not-allowed;
     }
+    button.send-btn.stop {
+      background: var(--vscode-button-secondaryBackground);
+      color: var(--vscode-button-secondaryForeground);
+    }
+    .stopped-note {
+      font-size: 11px;
+      font-style: italic;
+      color: var(--vscode-descriptionForeground);
+      margin-top: 4px;
+    }
 
     /* Welcome screen */
     .welcome {
@@ -411,7 +496,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     <div class="welcome" id="welcome">
       <h2>Groot AI</h2>
       <p>Your self-hosted AI coding assistant.<br>Ask me to write, explain, refactor, or debug code.</p>
-      <div class="shortcuts">Cmd+Enter to send &bull; Cmd+Shift+G for inline completions</div>
+      <div class="shortcuts">Enter to send &bull; Shift+Enter for a new line &bull; Cmd/Ctrl+Shift+G toggles inline completions</div>
     </div>
   </div>
 
@@ -422,7 +507,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         placeholder="Ask Groot anything..."
         rows="1"
       ></textarea>
-      <button class="send-btn" id="sendBtn" title="Send (Cmd+Enter)">&#9654;</button>
+      <button class="send-btn" id="sendBtn" title="Send (Enter)" aria-label="Send">&#9654;</button>
     </div>
   </div>
 
@@ -437,6 +522,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     let isStreaming = false;
     let currentResponseEl = null;
     let currentResponseText = '';
+    let codeCounter = 0;
 
     // Auto-resize textarea
     inputEl.addEventListener('input', () => {
@@ -452,7 +538,21 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       }
     });
 
-    sendBtn.addEventListener('click', sendMessage);
+    sendBtn.addEventListener('click', () => {
+      if (isStreaming) {
+        vscode.postMessage({ type: 'stopGeneration' });
+      } else {
+        sendMessage();
+      }
+    });
+
+    function setStreaming(streaming) {
+      isStreaming = streaming;
+      sendBtn.classList.toggle('stop', streaming);
+      sendBtn.innerHTML = streaming ? '&#9632;' : '&#9654;';
+      sendBtn.title = streaming ? 'Stop generating' : 'Send (Enter)';
+      sendBtn.setAttribute('aria-label', streaming ? 'Stop generating' : 'Send');
+    }
 
     function sendMessage() {
       const text = inputEl.value.trim();
@@ -478,13 +578,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     }
 
     function renderContent(text) {
-      // Parse code blocks
-      const parts = text.split(/(\\x60\\x60\\x60[\\s\\S]*?\\x60\\x60\\x60)/g);
-      return text
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;')
-        .replace(/\\n/g, '<br>');
+      return escapeHtml(text).replace(/\\n/g, '<br>');
     }
 
     /**
@@ -506,14 +600,16 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         const lang = match[1] || 'text';
         const code = match[2];
         const escapedCode = escapeHtml(code);
-        const codeId = 'code-' + Math.random().toString(36).substr(2, 9);
+        const codeId = 'code-' + (++codeCounter);
 
+        // No inline onclick: the CSP blocks it. The delegated click
+        // listener below reads data-action and data-target instead.
         result += '<div class="code-block-wrapper">' +
           '<div class="code-block-header">' +
-            '<span>' + lang + '</span>' +
+            '<span>' + escapeHtml(lang) + '</span>' +
             '<div class="code-block-actions">' +
-              '<button onclick="copyCode(\\'' + codeId + '\\')">Copy</button>' +
-              '<button onclick="insertCode(\\'' + codeId + '\\')">Insert</button>' +
+              '<button data-action="copyCode" data-target="' + codeId + '">Copy</button>' +
+              '<button data-action="insertCode" data-target="' + codeId + '" title="Insert at the cursor, or replace the selection">Insert</button>' +
             '</div>' +
           '</div>' +
           '<pre class="code-block" id="' + codeId + '">' + escapedCode + '</pre>' +
@@ -531,7 +627,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       return str
         .replace(/&/g, '&amp;')
         .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;');
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
     }
 
     function scrollToBottom() {
@@ -549,8 +646,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           break;
 
         case 'responseStart':
-          isStreaming = true;
-          sendBtn.disabled = true;
+          setStreaming(true);
           currentResponseText = '';
           const div = document.createElement('div');
           div.className = 'message assistant';
@@ -574,19 +670,18 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           break;
 
         case 'responseEnd':
-          isStreaming = false;
-          sendBtn.disabled = false;
+          setStreaming(false);
           if (currentResponseEl) {
             // Re-render with proper code block formatting
-            currentResponseEl.innerHTML = renderFinalContent(currentResponseText);
+            currentResponseEl.innerHTML = renderFinalContent(currentResponseText) +
+              (msg.cancelled ? '<div class="stopped-note">Stopped</div>' : '');
           }
           currentResponseEl = null;
           inputEl.focus();
           break;
 
         case 'responseError':
-          isStreaming = false;
-          sendBtn.disabled = false;
+          setStreaming(false);
           if (currentResponseEl) {
             currentResponseEl.innerHTML =
               '<div class="error-msg">Error: ' + escapeHtml(msg.error) +
@@ -609,20 +704,19 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       }
     });
 
-    // Code block actions
-    window.copyCode = function(id) {
-      const el = document.getElementById(id);
-      if (el) {
-        vscode.postMessage({ type: 'copyCode', code: el.textContent });
+    // Code block actions: one delegated listener for every Copy/Insert button.
+    messagesEl.addEventListener('click', (event) => {
+      const button = event.target instanceof Element ? event.target.closest('button[data-action]') : null;
+      if (!button) {
+        return;
       }
-    };
-
-    window.insertCode = function(id) {
-      const el = document.getElementById(id);
-      if (el) {
-        vscode.postMessage({ type: 'insertCode', code: el.textContent });
+      const action = button.getAttribute('data-action');
+      const el = document.getElementById(button.getAttribute('data-target') || '');
+      if (!el || (action !== 'copyCode' && action !== 'insertCode')) {
+        return;
       }
-    };
+      vscode.postMessage({ type: action, code: el.textContent });
+    });
 
     // Focus input on load
     inputEl.focus();
@@ -633,10 +727,5 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 }
 
 function getNonce(): string {
-  let text = '';
-  const possible = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
-  for (let i = 0; i < 32; i++) {
-    text += possible.charAt(Math.floor(Math.random() * possible.length));
-  }
-  return text;
+  return crypto.randomBytes(16).toString('base64');
 }
