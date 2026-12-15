@@ -94,6 +94,11 @@
         "title": "Groot AI: Fix Errors in Selected Code"
       },
       {
+        "command": "groot-ai.askAboutFile",
+        "title": "Groot AI: Ask About This File",
+        "icon": "$(file-code)"
+      },
+      {
         "command": "groot-ai.startServer",
         "title": "Groot AI: Start Inference Server",
         "icon": "$(play)"
@@ -118,6 +123,10 @@
       {
         "command": "groot-ai.toggleInlineCompletion",
         "title": "Groot AI: Toggle Inline Completions"
+      },
+      {
+        "command": "groot-ai.showLogs",
+        "title": "Groot AI: Show Logs"
       }
     ],
     "menus": {
@@ -143,6 +152,10 @@
         {
           "command": "groot-ai.fixErrors",
           "when": "editorHasSelection"
+        },
+        {
+          "command": "groot-ai.askAboutFile",
+          "when": "!editorHasSelection"
         }
       ],
       "view/title": [
@@ -150,6 +163,11 @@
           "command": "groot-ai.newChat",
           "when": "view == groot-ai.chatView",
           "group": "navigation"
+        },
+        {
+          "command": "groot-ai.askAboutFile",
+          "when": "view == groot-ai.chatView",
+          "group": "navigation@2"
         }
       ]
     },

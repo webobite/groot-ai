@@ -312,12 +312,14 @@ The key is kept in VS Code's encrypted secret storage, not in `settings.json`, s
 
 **Inline Completions** — As you type, Groot suggests code completions using Fill-in-the-Middle (FIM). Press Tab to accept. Toggle with Cmd+Shift+G. Files that usually hold secrets (`.env`, keys, credentials) are never sent.
 
-**Context Menu** — Select code, right-click, and choose from: Explain Code, Refactor Code, Generate Tests, Fix Errors.
+**Context Menu** — Select code, right-click, and choose from: Explain Code, Refactor Code, Generate Tests, Fix Errors. Fix Errors also sends the problems VS Code reports for those lines. With nothing selected, **Ask About This File** sends the whole file with your question (excluded files are never sent).
+
+**Logs** — `Groot AI: Show Logs` opens the Groot AI output channel: requests, kubectl calls and errors, never your key or code.
 
 **Server Controls** — Start/stop the GPU server directly from VS Code via the Command Palette:
 - `Groot AI: Start Inference Server` — scales to 1 replica, polls until ready
 - `Groot AI: Stop Inference Server` — scales to 0, releases the GPU node
-- `Groot AI: Check Server Status` — shows current state in status bar
+- `Groot AI: Check Server Status` — shows current state in the status bar and the dot in the chat header
 
 ---
 
