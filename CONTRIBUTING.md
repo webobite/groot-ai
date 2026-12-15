@@ -6,8 +6,8 @@ Thanks for your interest in contributing! This guide will help you get set up an
 
 ### Prerequisites
 
-- Node.js 18+
-- pnpm (`npm install -g pnpm`)
+- Node.js 22+
+- pnpm 9+ (`npm install -g pnpm@9`)
 - VS Code 1.128+
 - (Optional) A GKE cluster with vLLM deployed — see [README.md](README.md) for infrastructure setup
 
@@ -35,7 +35,12 @@ src/
 ├── vllmClient.ts             # OpenAI-compatible HTTP client for vLLM
 ├── chatViewProvider.ts       # Webview panel for chat with streaming
 ├── inlineCompletionProvider.ts  # FIM-based inline code suggestions
-└── serverControl.ts          # kubectl scale + status bar integration
+├── serverControl.ts          # kubectl scale + status bar integration
+├── apiKeyStore.ts            # API key in VS Code SecretStorage
+├── lib/                      # Pure helpers with no vscode import (unit tested)
+└── test/
+    ├── unit/                 # node:test, fast, no VS Code needed
+    └── integration/          # runs inside VS Code via @vscode/test-cli
 
 k8s/                          # Kubernetes deployment manifests (envsubst templates)
 ```
@@ -52,8 +57,12 @@ pnpm run check-types    # TypeScript type-check only
 ### Testing
 
 ```bash
-pnpm run test           # Run tests in VS Code test runner
+pnpm run test:unit      # Fast unit tests for src/lib (no VS Code needed)
+pnpm run test           # Integration tests inside a VS Code instance
+pnpm run package:vsix   # Build the installable .vsix
 ```
+
+CI runs all of these on every pull request, plus CodeQL, a dependency audit, ShellCheck and a Kubernetes manifest check. A pull request should be green before review.
 
 ## How to Contribute
 
@@ -63,7 +72,7 @@ Open an issue with:
 - VS Code version and OS
 - Steps to reproduce
 - Expected vs actual behavior
-- Relevant logs from the Output panel (select "Groot AI" from the dropdown)
+- Any error message shown, and the output of `Groot AI: Check Server Status`
 
 ### Suggesting Features
 
@@ -78,9 +87,9 @@ Open an issue with the `enhancement` label. Describe the use case and why it wou
 
 2. Make your changes. Follow the existing code style — the project uses TypeScript with ESLint.
 
-3. Make sure everything builds cleanly:
+3. Make sure everything builds cleanly and tests pass:
    ```bash
-   pnpm run compile
+   pnpm run compile && pnpm run test:unit
    ```
 
 4. Commit with a clear message:
@@ -102,7 +111,7 @@ Open an issue with the `enhancement` label. Describe the use case and why it wou
 - **Model support** — Testing with other vLLM-compatible models (CodeLlama, DeepSeek-Coder, StarCoder2)
 - **Streaming improvements** — Better handling of partial SSE chunks
 - **Webview UI** — Chat panel styling, markdown rendering, code highlighting
-- **Tests** — Unit tests for the vLLM client, integration tests for the extension
+- **Tests** — More coverage for the chat view and server controls
 - **Documentation** — Guides for deploying on AWS EKS, Azure AKS, or bare-metal GPU servers
 - **Alternative backends** — Support for Ollama, llama.cpp server, or TGI as inference backends
 

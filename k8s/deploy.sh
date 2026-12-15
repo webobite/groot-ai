@@ -139,7 +139,9 @@ if grep -qE -- '--api-key[[:space:]]+(""|'"''"'|$)' "$RENDERED_DIR/deployment.ya
   echo "ERROR: rendered deployment passes an empty --api-key to vLLM."
   fail=1
 fi
-if ! grep -q 'VLLM_API_KEY="$(cat /secrets/api-key)"' "$RENDERED_DIR/deployment.yaml"; then
+# The $(...) below is a literal string to look for, not something to expand.
+# shellcheck disable=SC2016
+if ! grep -qF 'VLLM_API_KEY="$(cat /secrets/api-key)"' "$RENDERED_DIR/deployment.yaml"; then
   echo "ERROR: rendered deployment no longer reads the API key from /secrets/api-key."
   fail=1
 fi

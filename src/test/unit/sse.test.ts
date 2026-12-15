@@ -41,5 +41,5 @@ test('flush returns a final line without a trailing newline', () => {
 
 test('handles CRLF line endings', () => {
   const parser = new SseParser();
-  assert.deepEqual(parser.feed(chunk('crlf').replace('\n', '\r\n')), ['crlf']);
+  assert.deepEqual(parser.feed(chunk('crlf').replaceAll('\n', '\r\n')), ['crlf']);
 });
