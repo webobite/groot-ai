@@ -5,6 +5,21 @@ All notable changes to Groot AI will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- "Groot AI" output channel with a log of requests, kubectl calls and failures (`Groot AI: Show Logs`, and a Show Logs button on server errors). The API key, prompts and code are never logged.
+- Live server status dot in the chat header (online, starting, stopping, stopped, problem); click it to check again.
+- `Fix Errors` now sends the problems VS Code reports for the selected lines (compiler and lint errors) along with the code.
+- `Groot AI: Ask About This File` asks a question with the whole active file as context. Excluded files (such as `.env` and keys) are never sent; long files are cut at a line boundary.
+
+### Security
+
+- API key moved to VS Code secret storage; server and cluster settings are user-only; extension disabled in untrusted workspaces.
+- vLLM always requires the API key; external LoadBalancer needs an allowed source range.
+- Shell commands run without a shell and every GKE setting is validated.
+
 ## [0.1.0] - 2026-09-02
 
 ### Added

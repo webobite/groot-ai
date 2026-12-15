@@ -1,4 +1,5 @@
 import * as vscode from 'vscode';
+import { log } from './log';
 import { ApiKeyStore } from './apiKeyStore';
 import { AbortError, requestText, streamText } from './lib/httpClient';
 import { ChatMessage } from './lib/history';
@@ -40,6 +41,7 @@ export function toAbortSignal(token?: vscode.CancellationToken): { signal?: Abor
  */
 export class VllmClient {
   private static warnedInsecureUrls = new Set<string>();
+  private lastInlineError?: string;
 
   constructor(private readonly apiKeys: ApiKeyStore) {}
 
@@ -88,7 +90,9 @@ export class VllmClient {
       const models = (data.data ?? []).map((m) => String(m.id ?? '')).filter(Boolean);
       return { ok: true, models };
     } catch (err) {
-      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      const error = err instanceof Error ? err.message : String(err);
+      log.warn(`Health check failed: ${error}`);
+      return { ok: false, error };
     }
   }
 
@@ -138,8 +142,10 @@ export class VllmClient {
       return { text, cancelled: false };
     } catch (err) {
       if (err instanceof AbortError) {
+        log.info('Chat request stopped by the user');
         return { text, cancelled: true };
       }
+      log.error('Chat request failed', err);
       throw err;
     } finally {
       dispose();
@@ -174,8 +180,15 @@ export class VllmClient {
       const text = data.choices?.[0]?.text;
       // Keep leading whitespace and newlines: they carry indentation and
       // line breaks. Only trailing whitespace is dropped.
+      this.lastInlineError = undefined;
       return typeof text === 'string' ? text.trimEnd() : '';
-    } catch {
+    } catch (err) {
+      // Log each new kind of failure once, not on every keystroke.
+      const message = err instanceof Error ? err.message : String(err);
+      if (!(err instanceof AbortError) && message !== this.lastInlineError) {
+        this.lastInlineError = message;
+        log.warn(`Inline completion failed: ${message}`);
+      }
       return '';
     } finally {
       dispose();

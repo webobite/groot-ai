@@ -2,6 +2,7 @@ import * as vscode from 'vscode';
 import * as crypto from 'crypto';
 import { VllmClient } from './vllmClient';
 import { ChatMessage, trimHistory } from './lib/history';
+import type { ServerStatus } from './serverControl';
 
 /**
  * Webview provider for the Groot AI chat sidebar.
@@ -32,6 +33,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   private busy = false;
   private currentRequest?: vscode.CancellationTokenSource;
   private viewReady?: { promise: Promise<void>; resolve: () => void };
+  private serverStatus: ServerStatus = 'unknown';
 
   constructor(
     private readonly extensionUri: vscode.Uri,
@@ -74,6 +76,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         case 'clearChat':
           this.clearChat();
           break;
+        case 'refreshStatus':
+          await vscode.commands.executeCommand('groot-ai.serverStatus');
+          break;
         case 'insertCode':
           if (typeof msg.code === 'string') {
             await this.insertCodeInEditor(msg.code);
@@ -94,7 +99,18 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       this.currentRequest?.cancel();
     });
 
+    this.postServerStatus();
     this.viewReady?.resolve();
+  }
+
+  /** Show the server state as the dot in the chat header. */
+  setServerStatus(status: ServerStatus) {
+    this.serverStatus = status;
+    this.postServerStatus();
+  }
+
+  private postServerStatus() {
+    void this.webviewView?.webview.postMessage({ type: 'serverStatus', status: this.serverStatus });
   }
 
   /** Open the chat view (if needed) and wait until it can receive messages. */
@@ -275,8 +291,23 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       border-radius: 50%;
       background: var(--vscode-testing-iconFailed);
     }
-    .status-dot.connected {
+    .status-dot {
+      cursor: pointer;
+      border: none;
+      padding: 0;
+    }
+    .status-dot.online {
       background: var(--vscode-testing-iconPassed);
+    }
+    .status-dot.starting, .status-dot.stopping {
+      background: var(--vscode-testing-iconQueued, var(--vscode-editorWarning-foreground));
+      animation: pulse 1.2s ease-in-out infinite;
+    }
+    .status-dot.unknown {
+      background: var(--vscode-descriptionForeground);
+    }
+    @keyframes pulse {
+      50% { opacity: 0.35; }
     }
 
     /* Messages area */
@@ -489,7 +520,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 <body>
   <div class="header">
     <h3>Groot AI</h3>
-    <div class="status-dot" id="statusDot" title="Server disconnected"></div>
+    <button class="status-dot unknown" id="statusDot" title="Server status unknown. Click to check." aria-label="Server status unknown. Click to check."></button>
   </div>
 
   <div class="messages" id="messages">
@@ -697,10 +728,21 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           welcomeEl.style.display = 'flex';
           break;
 
-        case 'serverStatus':
-          statusDot.className = 'status-dot' + (msg.connected ? ' connected' : '');
-          statusDot.title = msg.connected ? 'Server connected' : 'Server disconnected';
+        case 'serverStatus': {
+          const labels = {
+            online: 'Server online',
+            offline: 'Server stopped',
+            starting: 'Server starting',
+            stopping: 'Server stopping',
+            error: 'Server problem',
+            unknown: 'Server status unknown',
+          };
+          const status = Object.prototype.hasOwnProperty.call(labels, msg.status) ? msg.status : 'unknown';
+          statusDot.className = 'status-dot ' + status;
+          statusDot.title = labels[status] + '. Click to check.';
+          statusDot.setAttribute('aria-label', statusDot.title);
           break;
+        }
       }
     });
 
@@ -717,6 +759,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       }
       vscode.postMessage({ type: action, code: el.textContent });
     });
+
+    // The status dot asks the extension to check the server again.
+    statusDot.addEventListener('click', () => vscode.postMessage({ type: 'refreshStatus' }));
 
     // Focus input on load
     inputEl.focus();
