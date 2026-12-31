@@ -1,0 +1,15 @@
+{
+  "model": "opusplan",
+  "permissions": {
+    "allow": ["Bash(./verify.sh)"]
+  },
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          { "type": "command", "command": "\"$CLAUDE_PROJECT_DIR\"/.claude/hooks/verify-on-stop.sh", "timeout": 900 }
+        ]
+      }
+    ]
+  }
+}
